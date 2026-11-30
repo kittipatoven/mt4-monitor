@@ -257,7 +257,20 @@ def render_all(data, age, tick, trend=0, chart=None, sysinfo=None):
     for i, (label, value) in enumerate((("BALANCE", money(bal)), ("EQUITY", money(eq)))):
         y = 38 + i * 36
         d.text((262, y), label, font=font("bold", 11), fill=MUTED)
-        d.text((262, y + 12), value, font=fit_font(d, value, "bold", 20, 204, 12), fill=TEXT)
+        d.text((262, y + 12), value, font=fit_font(d, value, "bold", 18, 98, 10), fill=TEXT)
+
+    # Profit of orders closed today (MonitorEA 1.10+; "-" = not reported)
+    today = data.get("today")
+    card(d, (368, 40, W - 14, 108), radius=8)
+    d.text((376, 45), "TODAY", font=font("bold", 11), fill=MUTED)
+    tv = signed(today["profit"]) if today else "-"
+    d.text((376, 61), tv, font=fit_font(d, tv, "bold", 20, 82, 10),
+           fill=pl_colour(today["profit"]) if today else MUTED)
+    ts = f"{today['closed']} closed" if today else "no data"
+    if today and cur == "USC":
+        usd = today["profit"] / 100
+        ts = f"{'-' if usd < 0 else '+'}${abs(usd):,.2f} · {today['closed']}"
+    d.text((376, 89), ts, font=fit_font(d, ts, "regular", 11, 82, 8), fill=MUTED)
 
     # Row 2: margin / leverage chips
     lev = acc.get("leverage")
@@ -290,9 +303,9 @@ def render_all(data, age, tick, trend=0, chart=None, sysinfo=None):
         d.text((206, y), f"{o['lots']:.2f}", font=font("regular", 13), fill=TEXT)
         sltp = []
         if o.get("sl"):
-            sltp.append(f"SL {o['sl']:g}")
+            sltp.append(f"SL {o['sl']:.10g}")
         if o.get("tp"):
-            sltp.append(f"TP {o['tp']:g}")
+            sltp.append(f"TP {o['tp']:.10g}")
         if sltp:
             d.text((252, y + 1), "  ".join(sltp), font=font("regular", 11), fill=MUTED)
         p = signed(o["profit"])
