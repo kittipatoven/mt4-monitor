@@ -113,11 +113,23 @@ def validate(payload):
                 "type": int(o.get("type", -1)),
                 "lots": _num(o.get("lots", 0)),
                 "profit": _num(o.get("profit", 0)),
+                "open_price": _num(o.get("open_price", 0)),
+                "sl": _num(o.get("sl", 0)),
+                "tp": _num(o.get("tp", 0)),
                 "magic": int(o.get("magic", 0)),
             })
         except (TypeError, ValueError):
             return None, "order fields invalid"
     payload["orders"] = clean_orders
+
+    today = payload.get("today")             # MonitorEA 1.10+; missing/null = unknown
+    if today is not None:
+        if not isinstance(today, dict):
+            return None, "'today' must be an object"
+        try:
+            payload["today"] = {"profit": _num(today.get("profit")), "closed": int(_num(today.get("closed", 0)))}
+        except (TypeError, ValueError):
+            return None, "today fields invalid"
 
     for key in ("terminal", "capybara", "monitor"):
         if not isinstance(payload.get(key, {}), dict):

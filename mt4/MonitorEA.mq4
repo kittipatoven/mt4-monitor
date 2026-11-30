@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.00"
+#property version   "1.10"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -19,12 +19,16 @@ input int    InpIntervalSec  = 5;                                   // Send ever
 input int    InpTimeoutMs    = 3000;                                // HTTP timeout
 input int    InpCapybaraMagic = -1;                                 // Capybara magic number (-1 = unknown)
 input int    InpMaxOrders    = 50;                                  // Max orders per snapshot
+input int    InpDayGmtOffset = 7;                                   // "Today" starts at 00:00 in GMT+N (7 = Thailand)
+input int    InpServerGmtOffset = 0;                                // Broker server GMT+N, used until a tick arrives (Exness = 0)
 
 #define KEY_FILE "MonitorEA_key.txt"
 
 int    g_failStreak = 0;
 bool   g_warnedUrl  = false;
 string g_apiKey     = "";
+int      g_serverOffset = 0;      // broker server time minus GMT, seconds
+datetime g_lastServer   = 0;
 
 //+------------------------------------------------------------------+
 string LoadKeyFile()
@@ -48,6 +52,8 @@ int OnInit()
       Alert("MonitorEA: no API key. Put it in MQL4\\Files\\" + KEY_FILE + " or set InpApiKey");
       return(INIT_PARAMETERS_INCORRECT);
      }
+   g_serverOffset = InpServerGmtOffset * 3600;
+   g_lastServer   = TimeCurrent();
    int interval = MathMax(2, InpIntervalSec);
    if(!EventSetTimer(interval))
      {
@@ -93,6 +99,55 @@ string JsonEscape(string s)
 string JStr(string s)  { return("\"" + JsonEscape(s) + "\""); }
 string JNum(double v, int digits) { return(DoubleToString(v, digits)); }
 string JBool(bool b)   { return(b ? "true" : "false"); }
+
+//+------------------------------------------------------------------+
+//| Start of "today" (00:00 in GMT+InpDayGmtOffset) as server time.   |
+//| Uses the VPS clock, so it is also right at weekends when          |
+//| TimeCurrent() stands still at the last tick.                      |
+//+------------------------------------------------------------------+
+datetime DayStartServer()
+  {
+   datetime server = TimeCurrent();
+   if(server != g_lastServer)             // a fresh tick: measure the broker's GMT offset
+     {
+      g_lastServer = server;
+      double half_hours = ((double)(long)server - (double)(long)TimeGMT()) / 1800.0;
+      g_serverOffset = (int)MathRound(half_hours) * 1800;
+     }
+   long shift = InpDayGmtOffset * 3600;
+   long local = (long)TimeGMT() + shift;
+   return((datetime)(local - local % 86400 - shift + g_serverOffset));
+  }
+
+//+------------------------------------------------------------------+
+//| Closed BUY/SELL orders since the start of today. Deposits and     |
+//| withdrawals are not profit and are left out. MT4 only exposes the |
+//| period selected in the Account History tab.                       |
+//+------------------------------------------------------------------+
+string TodayJson()
+  {
+   datetime from = DayStartServer();
+   double profit = 0.0;
+   int closed = 0;
+   bool ok = true;
+   for(int i = OrdersHistoryTotal() - 1; i >= 0; i--)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
+        {
+         ok = false;
+         break;
+        }
+      if(OrderType() > OP_SELL || OrderCloseTime() < from)
+         continue;
+      profit += OrderProfit() + OrderSwap() + OrderCommission();
+      closed++;
+     }
+   if(!ok)
+      return("null");                     // unknown is better than a wrong total
+   return("{\"profit\":" + JNum(profit, 2)
+      + ",\"closed\":" + IntegerToString(closed)
+      + ",\"from\":" + IntegerToString((long)from) + "}");
+  }
 
 //+------------------------------------------------------------------+
 string BuildJson()
@@ -167,7 +222,7 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.00\""
+      + "\"version\":\"1.10\""
       + ",\"interval\":" + IntegerToString(InpIntervalSec)
       + ",\"orders_total\":" + IntegerToString(total)
       + "}";
@@ -180,6 +235,7 @@ string BuildJson()
       + ",\"account\":"     + acc
       + ",\"terminal\":"    + term
       + ",\"capybara\":"    + capy
+      + ",\"today\":"       + TodayJson()
       + ",\"orders\":["     + orders + "]"
       + "}");
   }
