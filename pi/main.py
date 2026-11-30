@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import queue
 import threading
 import time
 
@@ -20,6 +21,7 @@ from flask import Flask, jsonify, request
 
 import config
 import insights
+import power
 from lcd import (BIG_A, BIG_B, BIG_C, CHECK, CROSS, DOT, DOWN, FULL, HALF, HEART, SPARK, TDN,
                  TUP, UP, ConsoleLcd, I2CLcd)
 
@@ -536,18 +538,28 @@ def _refresh_sysinfo():
     _SYSINFO.update(at=time.monotonic(), info=info, busy=False)
 
 
+def is_urgent(data, received_at, now):
+    """Worth waking a dark screen for: danger, broker / AutoTrading off, or no data."""
+    if data is None:
+        return False
+    term = data.get("terminal", {})
+    return (now - received_at > config.STALE_SECONDS or term.get("connected") is False
+            or term.get("trade_allowed") is False or insights.risk(data)["level"] == insights.DANGER)
+
+
 def tft_loop(stop_event):
     """Draw when data arrives or the screen is tapped, and at least once a second."""
     import tft
     out = None
     index, page_started, tick = 0, 0.0, 0
     hold_until = 0.0                    # after a tap, stay on the chosen page a while
-    tapped = threading.Event()
+    gestures, menu = queue.SimpleQueue(), power.Menu()
+    thai = config.LANG == "th" and tft.has_thai()
     if not config.TFT_PREVIEW:
-        def on_tap():
-            tapped.set()
+        def on_gesture(kind):
+            gestures.put(kind)
             _redraw.set()
-        threading.Thread(target=tft.watch_touch, args=(on_tap, stop_event),
+        threading.Thread(target=tft.watch_touch, args=(on_gesture, stop_event),
                          daemon=True).start()
     while not stop_event.is_set():
         try:
@@ -558,10 +570,33 @@ def tft_loop(stop_event):
                 page_started = time.monotonic()
             now = time.monotonic()
             data, received_at, _ = get_snapshot()
+            next_page = False
+            while not gestures.empty():
+                meaning = menu.gesture(gestures.get(), now)
+                if meaning == "page":
+                    next_page = True
+                elif meaning in ("reboot", "poweroff"):
+                    log.info("touch screen: %s", meaning)
+                    _tracker.flush()
+                    out.show(tft.render_goodbye(meaning, thai))
+                    if not power.request(meaning):
+                        log.warning("power helper missing - run install.sh again")
+                        menu.failed()
+                        out.show(tft.render_message("NOT AVAILABLE", "Run install.sh again"))
+                        stop_event.wait(4)
+            menu.tick(now, is_urgent(data, received_at, now))
+            if menu.mode == "done":
+                stop_event.wait(1)
+                continue
+            if menu.mode != "pages":
+                out.show(tft.render_power_menu(power.ITEMS, menu.index, thai) if menu.mode == "menu"
+                         else tft.Image.new("RGB", (tft.W, tft.H)))
+                _redraw.wait(1)
+                _redraw.clear()
+                continue
             frames = build_tft_frames(data, received_at, now, tick, get_history(),
                                       read_wifi_state(), account_notice(now))
-            if tapped.is_set():                       # tap = next page, then hold it 20 s
-                tapped.clear()
+            if next_page:                             # tap = next page, then hold it 20 s
                 index, page_started, hold_until = (index + 1) % len(frames), now, now + 20
             if index >= len(frames):
                 index, page_started = 0, now

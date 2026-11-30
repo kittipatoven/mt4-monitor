@@ -134,6 +134,12 @@ class Tracker:
             log.warning("state file ignored: %s", exc)
             self._reset(None)
 
+    def flush(self):
+        """Save now (the Pi is about to restart or shut down)."""
+        with self._lock:
+            self._dirty, self._saved_at = True, -1e9
+            self._save(time.monotonic())
+
     def _save(self, now):
         if not self._path or not self._dirty or now - self._saved_at < 30:
             return
