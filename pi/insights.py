@@ -19,6 +19,7 @@ SAFE, WATCH, DANGER = 0, 1, 2
 LEVEL_NAMES = ("SAFE", "WATCH", "DANGER")
 GAP_SECONDS = 60          # after a longer data gap, open orders are "already known", not new
 MIN_LOT_SAMPLES = 10      # do not judge lot sizes before seeing this many orders
+CLOCK_GRACE = 600         # the Pi has no RTC: after boot its clock can run behind until NTP syncs
 
 TEXT = {
     "lot_spike": ("Lot {lots:.2f} is {x:.1f}x the usual size", "ออเดอร์ {lots:.2f} lot ใหญ่กว่าปกติ {x:.1f} เท่า"),
@@ -109,6 +110,7 @@ class Tracker:
     def _reset(self, login):
         self.login = login
         self.day, self.max_dd, self.max_dd_at = None, 0.0, None
+        self.day_behind_since = None
         self.known = set()
         self.lots = collections.deque(maxlen=50)
         self.new_times = collections.deque(maxlen=200)
@@ -124,6 +126,7 @@ class Tracker:
             self.login, self.day = s["login"], s["day"]
             self.max_dd, self.max_dd_at = float(s["max_dd"]), s["max_dd_at"]
             self.lots.extend(float(v) for v in s["lots"])
+            self.known = {int(t) for t in s.get("known", [])}
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -138,11 +141,27 @@ class Tracker:
             tmp = self._path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"login": self.login, "day": self.day, "max_dd": self.max_dd,
-                           "max_dd_at": self.max_dd_at, "lots": list(self.lots)}, f)
+                           "max_dd_at": self.max_dd_at, "lots": list(self.lots),
+                           "known": sorted(self.known)}, f)
             os.replace(tmp, self._path)
         except OSError as exc:
             log.warning("state not saved (kept in memory): %s", exc)
             self._path = None
+
+    def _new_day(self, day, now):
+        """True when the stored day must be replaced by `day`.
+
+        An earlier date right after a boot is a clock that has not synced yet, so it must
+        not wipe today's values. If it stays earlier, the stored day was the wrong one."""
+        if self.day is None or day > self.day:
+            self.day_behind_since = None
+            return True
+        if day == self.day:
+            self.day_behind_since = None
+            return False
+        if self.day_behind_since is None:
+            self.day_behind_since = now
+        return now - self.day_behind_since >= CLOCK_GRACE
 
     def update(self, data, now, wall=None):
         wall = time.localtime() if wall is None else wall
@@ -152,7 +171,7 @@ class Tracker:
             if login is not None and login != self.login:
                 self._reset(login)
             day = time.strftime("%Y-%m-%d", wall)
-            if day != self.day:
+            if self._new_day(day, now):
                 self.day, self.max_dd, self.max_dd_at, self._dirty = day, 0.0, None, True
             dd = drawdown_pct(acc)
             if dd > self.max_dd + 0.005:
@@ -171,7 +190,8 @@ class Tracker:
                             self.spikes[ticket] = (o["lots"], o["lots"] / usual)
                 self.lots.append(o["lots"])
                 self._dirty = True
-            self.known = set(market)
+            if self.known != set(market):
+                self.known, self._dirty = set(market), True
             self.spikes = {t: v for t, v in self.spikes.items() if t in market}
             self.last = now
             self._save(now)
