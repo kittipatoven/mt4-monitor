@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.10"
+#property version   "1.20"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -127,8 +127,14 @@ datetime DayStartServer()
 string TodayJson()
   {
    datetime from = DayStartServer();
-   double profit = 0.0;
-   int closed = 0;
+   // Local (GMT+InpDayGmtOffset) calendar day, for the week (Monday) and month starts.
+   datetime local = (datetime)((long)from - g_serverOffset + InpDayGmtOffset * 3600);
+   datetime weekFrom  = from - ((TimeDayOfWeek(local) + 6) % 7) * 86400;
+   datetime monthFrom = from - (TimeDay(local) - 1) * 86400;
+   double days[7];
+   ArrayInitialize(days, 0.0);            // days[6] = today, days[0] = six days ago
+   double profit = 0.0, week = 0.0, month = 0.0, best = 0.0, worst = 0.0;
+   int closed = 0, wins = 0, losses = 0;
    bool ok = true;
    for(int i = OrdersHistoryTotal() - 1; i >= 0; i--)
      {
@@ -137,14 +143,39 @@ string TodayJson()
          ok = false;
          break;
         }
-      if(OrderType() > OP_SELL || OrderCloseTime() < from)
+      if(OrderType() > OP_SELL)
          continue;
-      profit += OrderProfit() + OrderSwap() + OrderCommission();
+      datetime t = OrderCloseTime();
+      double net = OrderProfit() + OrderSwap() + OrderCommission();
+      if(t >= weekFrom)  week  += net;
+      if(t >= monthFrom) month += net;
+      int day = 6;
+      if(t < from)
+         day = 5 - (int)(((long)from - (long)t - 1) / 86400);
+      if(day >= 0)
+         days[day] += net;
+      if(t < from)
+         continue;
+      if(closed == 0 || net > best)  best  = net;
+      if(closed == 0 || net < worst) worst = net;
+      if(net > 0.0)      wins++;
+      else if(net < 0.0) losses++;
+      profit += net;
       closed++;
      }
    if(!ok)
       return("null");                     // unknown is better than a wrong total
+   string list = "";
+   for(int k = 0; k < 7; k++)
+      list += (k > 0 ? "," : "") + JNum(days[k], 2);
    return("{\"profit\":" + JNum(profit, 2)
+      + ",\"wins\":" + IntegerToString(wins)
+      + ",\"losses\":" + IntegerToString(losses)
+      + ",\"best\":" + JNum(best, 2)
+      + ",\"worst\":" + JNum(worst, 2)
+      + ",\"week\":" + JNum(week, 2)
+      + ",\"month\":" + JNum(month, 2)
+      + ",\"days\":[" + list + "]"
       + ",\"closed\":" + IntegerToString(closed)
       + ",\"from\":" + IntegerToString((long)from) + "}");
   }
@@ -222,7 +253,7 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.10\""
+      + "\"version\":\"1.20\""
       + ",\"interval\":" + IntegerToString(InpIntervalSec)
       + ",\"orders_total\":" + IntegerToString(total)
       + "}";

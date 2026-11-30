@@ -62,7 +62,7 @@ if [ -n "$TS_KEY" ] && ! [[ "$TS_KEY" =~ ^tskey- ]]; then
   die "--ts-key must start with tskey-"
 fi
 
-NEEDED="main.py tft.py lcd.py config.py test_sender.py requirements.txt mt4-monitor.service mt4-monitor.env.example mt4mon uninstall.sh wifi_setup.py mt4-wifi.service mt4-captive.conf sshwatch.sh mt4-sshwatch.service mt4-sshwatch.timer"
+NEEDED="main.py insights.py tft.py lcd.py config.py test_sender.py requirements.txt mt4-monitor.service mt4-monitor.env.example mt4mon uninstall.sh wifi_setup.py mt4-wifi.service mt4-captive.conf sshwatch.sh mt4-sshwatch.service mt4-sshwatch.timer"
 have_all() { for f in $NEEDED; do [ -f "$1/$f" ] || return 1; done; }
 if [ -z "$SRC" ] || ! have_all "$SRC"; then
   # Run through a pipe (curl | bash) or from an incomplete folder: fetch the project.
@@ -83,6 +83,8 @@ echo "MT4 Trading Monitor V1 installer  (source: $SRC)"
 step "1/7 Packages"
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq i2c-tools python3-venv curl iptables dnsmasq-base >/dev/null
+# Thai font for the summary line (optional: without any Thai font it is shown in English)
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fonts-tlwg-loma-ttf >/dev/null 2>&1 || true
 ok "i2c-tools, python3-venv, curl, iptables, dnsmasq-base"
 # Python libraries from apt: much faster than pip on a Pi 3 (pip fills any gap later).
 if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-flask python3-waitress python3-smbus2      python3-pil python3-qrcode fonts-dejavu-core >/dev/null 2>&1; then
@@ -123,7 +125,7 @@ step "3/7 App files ($APP)"
 id "$SVC_USER" >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin "$SVC_USER"
 usermod -aG i2c "$SVC_USER"
 mkdir -p "$APP"
-for f in config.py lcd.py main.py tft.py test_sender.py requirements.txt uninstall.sh wifi_setup.py sshwatch.sh; do
+for f in config.py lcd.py main.py insights.py tft.py test_sender.py requirements.txt uninstall.sh wifi_setup.py sshwatch.sh; do
   tr -d '\r' < "$SRC/$f" > "$APP/$f"
   chmod 644 "$APP/$f"
 done

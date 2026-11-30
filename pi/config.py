@@ -62,6 +62,20 @@ STALE_SECONDS = _env_int("MT4MON_STALE_SECONDS", 30)
 # Max individual order pages per cycle (the summary page always shows totals).
 MAX_ORDER_PAGES = _env_int("MT4MON_MAX_ORDER_PAGES", 5)
 
+# --- Smart summary (fixed rules; 0 switches a rule off) --------------------
+LANG = os.environ.get("MT4MON_LANG", "th").strip().lower()   # summary line: th | en
+RISK_DD_WATCH = _env_float("MT4MON_RISK_DD_WATCH", 2.0)      # floating loss, % of balance
+RISK_DD_DANGER = _env_float("MT4MON_RISK_DD_DANGER", 5.0)
+RISK_ML_WATCH = _env_float("MT4MON_RISK_ML_WATCH", 500.0)    # margin level below this %
+RISK_ML_DANGER = _env_float("MT4MON_RISK_ML_DANGER", 200.0)
+RISK_LOTS_WATCH = _env_float("MT4MON_RISK_LOTS_WATCH", 0.05)   # open lots per 1000 of balance
+RISK_LOTS_DANGER = _env_float("MT4MON_RISK_LOTS_DANGER", 0.15)
+BURST_ORDERS = _env_int("MT4MON_BURST_ORDERS", 5)            # this many new orders ...
+BURST_SECONDS = _env_int("MT4MON_BURST_SECONDS", 300)        # ... within this time = unusual
+LOT_SPIKE = _env_float("MT4MON_LOT_SPIKE", 3.0)              # order this many times the usual lot
+# Keeps today's max drawdown across restarts (systemd sets STATE_DIRECTORY).
+STATE_DIR = os.environ.get("STATE_DIRECTORY", "").split(":")[0].strip()
+
 # --- Alerts / backlight --------------------------------------------------
 # Blink backlight + alert page when floating loss reaches this % of balance (0 = off).
 DD_ALERT_PCT = _env_float("MT4MON_DD_ALERT_PCT", 2.0)

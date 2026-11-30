@@ -33,11 +33,24 @@ _FONT_FILES = {
     "regular": ["DejaVuSans.ttf", "segoeui.ttf", "arial.ttf"],
     "mono": ["DejaVuSansMono-Bold.ttf", "consola.ttf"],
 }
+# Thai text (summary line): Loma if installed, else FreeSerif; Leelawadee/Tahoma on Windows.
+_THAI_FONTS = ["/usr/share/fonts/truetype/tlwg/Loma-Bold.ttf",
+               "/usr/share/fonts/truetype/freefont/FreeSerifBold.ttf",
+               "C:/Windows/Fonts/LeelaUIb.ttf", "C:/Windows/Fonts/tahomabd.ttf"]
+_thai_path = next((p for p in _THAI_FONTS if os.path.exists(p)), None)
 _font_cache = {}
+
+
+def has_thai():
+    return _thai_path is not None
 
 
 def font(kind, size):
     key = (kind, size)
+    if kind == "thai" and key not in _font_cache:
+        if not has_thai():
+            return font("bold", size)
+        _font_cache[key] = ImageFont.truetype(_thai_path, size)
     if key not in _font_cache:
         for d in _FONT_DIRS:
             for name in _FONT_FILES[kind]:
@@ -232,7 +245,108 @@ def render_dashboard(data, age, tick, trend=0, chart=None, index=0, count=2):
 ORDER_TYPES = {0: "BUY", 1: "SELL", 2: "BUY LMT", 3: "SELL LMT", 4: "BUY STP", 5: "SELL STP"}
 
 
-def render_all(data, age, tick, trend=0, chart=None, sysinfo=None):
+LEVEL_COLOURS = (GREEN, AMBER, RED)
+LEVEL_NAMES = ("SAFE", "WATCH", "DANGER")
+
+
+def headline_bar(d, y, ins, h=24):
+    """Summary sentence on the left, risk gauge (word + 3 steps) on the right."""
+    text, tone = ins["headline"]
+    level = ins["risk"]["level"]
+    colour = LEVEL_COLOURS[tone]
+    card(d, (14, y, W - 14, y + h), radius=7, fill=tuple(c // 6 + 8 for c in colour))
+    d.rectangle((14, y + 4, 17, y + h - 4), fill=colour)
+    name, rc, f = LEVEL_NAMES[level], LEVEL_COLOURS[level], font("bold", 12)
+    x = W - 22 - 3 * 13
+    for i in range(3):
+        d.rounded_rectangle((x + i * 13, y + 8, x + i * 13 + 10, y + h - 8), radius=2,
+                            fill=rc if i <= level else LINE)
+    nx = x - 8 - text_w(d, name, f)
+    d.text((nx, y + h / 2), name, font=f, fill=rc, anchor="lm")
+    kind = "thai" if any("\u0e00" <= ch <= "\u0e7f" for ch in text) else "bold"
+    d.text((26, y + h / 2), text, font=fit_font(d, text, kind, 15, nx - 36, 9), fill=TEXT, anchor="lm")
+
+
+def day_bars(d, box, days):
+    """7 daily profits around a zero line; sign is shown by direction and label, not only colour."""
+    x0, y0, x1, y1 = box
+    f, small = font("bold", 10), font("regular", 10)
+    top, bottom = y0 + 13, y1 - 28                   # room for value labels and weekday names
+    hi, lo = max(0.0, *days), min(0.0, *days)
+    span = (hi - lo) or 1.0
+    zero = top + (bottom - top) * hi / span if hi > lo else bottom
+    slot = (x1 - x0) / len(days)
+    now = time.time()
+    for i, v in enumerate(days):
+        cx = x0 + slot * (i + 0.5)
+        yv = zero - (bottom - top) * v / span
+        if abs(yv - zero) >= 1:
+            up = v > 0
+            bar = (round(cx) - 10, round(min(yv, zero)), round(cx) + 10, round(max(yv, zero)))
+            colour = GREEN if up else RED
+            if bar[3] - bar[1] >= 10:
+                d.rounded_rectangle(bar, radius=4, fill=colour, corners=(up, up, not up, not up))
+            else:                                     # older Pillow cannot round very short bars
+                d.rectangle(bar, fill=colour)
+        label = "0" if abs(v) < 0.005 else f"{v:+,.0f}" if abs(v) < 10000 else f"{v / 1000:+,.0f}k"
+        d.text((cx, yv - 2 if v >= 0 else yv + 2), label, font=f, fill=TEXT, anchor="mb" if v >= 0 else "mt")
+        today = i == len(days) - 1
+        name = "TODAY" if today else time.strftime("%a", time.localtime(now - 86400 * (len(days) - 1 - i)))
+        d.text((cx, y1), name, font=f if today else small, fill=TEXT if today else MUTED, anchor="mb")
+    d.line((x0, zero, x1, zero), fill=MUTED, width=1)
+
+
+def render_stats(data, age, tick, ins):
+    """Tap page: today's statistics, 7-day profit bars, week / month, risk breakdown."""
+    im, d = new_page()
+    status_bar(d, data, age, tick)
+    today = data.get("today") or {}
+    full = "days" in today                            # MonitorEA 1.20+
+    decided = today.get("wins", 0) + today.get("losses", 0)
+    has = full and today.get("closed", 0) > 0
+    cells = [
+        ("WIN RATE", f"{today['wins'] / decided * 100:.0f}%" if full and decided else "-",
+         f"{today['wins']}W  {today['losses']}L" if full else "no data", TEXT),
+        ("BEST", signed(today["best"]) if has else "-", "today", pl_colour(today["best"]) if has else TEXT),
+        ("WORST", signed(today["worst"]) if has else "-", "today", pl_colour(today["worst"]) if has else TEXT),
+        ("MAX DRAWDOWN", f"-{ins['max_dd']:.2f}%" if ins["max_dd"] >= 0.005 else "0.00%",
+         f"at {ins['max_dd_at']}" if ins["max_dd_at"] else "today", TEXT),
+    ]
+    cw = (W - 28 - 3 * 6) // 4
+    for i, (label, value, sub, colour) in enumerate(cells):
+        x = 14 + i * (cw + 6)
+        card(d, (x, 42, x + cw, 100), radius=8)
+        d.text((x + 8, 47), label, font=fit_font(d, label, "bold", 10, cw - 14, 8), fill=MUTED)
+        d.text((x + 8, 61), value, font=fit_font(d, value, "bold", 18, cw - 14, 10), fill=colour)
+        d.text((x + 8, 84), sub, font=font("regular", 11), fill=MUTED)
+
+    card(d, (14, 106, 308, 284), radius=8)
+    d.text((24, 111), "PROFIT  ·  LAST 7 DAYS", font=font("bold", 10), fill=MUTED)
+    if full:
+        day_bars(d, (22, 126, 300, 280), today["days"])
+    else:
+        d.text((24, 186), "Needs MonitorEA 1.20", font=font("bold", 14), fill=MUTED)
+
+    for i, (label, key) in enumerate((("THIS WEEK", "week"), ("THIS MONTH", "month"))):
+        y = 106 + i * 47
+        card(d, (314, y, W - 14, y + 42), radius=8)
+        v = signed(today[key]) if full else "-"
+        d.text((324, y + 4), label, font=font("bold", 10), fill=MUTED)
+        d.text((324, y + 17), v, font=fit_font(d, v, "bold", 18, 134, 10),
+               fill=pl_colour(today[key]) if full else MUTED)
+
+    card(d, (314, 200, W - 14, 284), radius=8)
+    d.text((324, 205), "RISK", font=font("bold", 10), fill=MUTED)
+    for i, (_, label, value, lv, _) in enumerate(ins["risk"]["parts"]):
+        y = 222 + i * 20
+        d.text((324, y), label, font=font("regular", 11), fill=MUTED)
+        d.text((378, y - 1), value, font=fit_font(d, value, "bold", 12, 46, 8), fill=TEXT)
+        d.text((W - 20, y), LEVEL_NAMES[lv], font=font("bold", 9), fill=LEVEL_COLOURS[lv], anchor="ra")
+    headline_bar(d, 290, ins)
+    return im
+
+
+def render_all(data, age, tick, trend=0, chart=None, sysinfo=None, ins=None):
     """Everything on one 480x320 page: account, margin, orders, chart, CapyTrend, Pi status."""
     im, d = new_page()
     status_bar(d, data, age, tick)
@@ -312,14 +426,20 @@ def render_all(data, age, tick, trend=0, chart=None, sysinfo=None):
         d.text((W - 24 - text_w(d, p, font("bold", 13)), y), p, font=font("bold", 13), fill=pl_colour(o["profit"]))
 
     # Row 4: equity 1H chart
-    card(d, (14, 242, W - 14, 296), radius=8)
-    d.text((24, 245), "EQUITY 1H", font=font("bold", 10), fill=MUTED)
+    if ins:
+        headline_bar(d, 240, ins)
+    top = 268 if ins else 242
+    card(d, (14, top, W - 14, 298), radius=8)
+    d.text((24, top + 3), "EQUITY 1H", font=font("bold", 10), fill=MUTED)
     vals = [p for p in (chart or []) if p is not None]
     if len(vals) >= 2:
         ch = vals[-1] - vals[0]
         s = signed(ch)
-        d.text((W - 24 - text_w(d, s, font("bold", 11)), 244), s, font=font("bold", 11), fill=pl_colour(ch))
-    equity_chart(d, (24, 258, W - 24, 290), chart or [])
+        if ins:                                       # small card: text left, chart right
+            d.text((24, top + 14), s, font=font("bold", 11), fill=pl_colour(ch))
+        else:
+            d.text((W - 24 - text_w(d, s, font("bold", 11)), 244), s, font=font("bold", 11), fill=pl_colour(ch))
+    equity_chart(d, (106, top + 5, W - 24, 293) if ins else (24, 258, W - 24, 290), chart or [])
 
     # Footer: CapyTrend + Pi status
     capy = data.get("capybara") or {}
