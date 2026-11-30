@@ -72,6 +72,7 @@ RISK_LOTS_WATCH = _env_float("MT4MON_RISK_LOTS_WATCH", 0.05)   # open lots per 1
 RISK_LOTS_DANGER = _env_float("MT4MON_RISK_LOTS_DANGER", 0.15)
 BURST_ORDERS = _env_int("MT4MON_BURST_ORDERS", 5)            # this many new orders ...
 BURST_SECONDS = _env_int("MT4MON_BURST_SECONDS", 300)        # ... within this time = unusual
+HEADLINE_SECONDS = _env_int("MT4MON_HEADLINE_SECONDS", 15)   # keep a message at least this long
 LOT_SPIKE = _env_float("MT4MON_LOT_SPIKE", 3.0)              # order this many times the usual lot
 # Keeps today's max drawdown across restarts (systemd sets STATE_DIRECTORY).
 STATE_DIR = os.environ.get("STATE_DIRECTORY", "").split(":")[0].strip()
