@@ -10,12 +10,13 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.20"
+#property version   "1.30"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
 input string InpApiKey       = "";       // Leave empty to read MQL4\Files\MonitorEA_key.txt
-input int    InpIntervalSec  = 5;                                   // Send every N seconds (>=2)
+input int    InpFastMs       = 1000;                                // Send every N ms while orders are open (>=500)
+input int    InpIdleMs       = 5000;                                // Send every N ms with no open orders
 input int    InpTimeoutMs    = 3000;                                // HTTP timeout
 input int    InpCapybaraMagic = -1;                                 // Capybara magic number (-1 = unknown)
 input int    InpMaxOrders    = 50;                                  // Max orders per snapshot
@@ -29,6 +30,14 @@ bool   g_warnedUrl  = false;
 string g_apiKey     = "";
 int      g_serverOffset = 0;      // broker server time minus GMT, seconds
 datetime g_lastServer   = 0;
+uint     g_lastSend     = 0;      // GetTickCount() of the last send
+int      g_lastOrders   = -1;
+double   g_lastBalance  = 0.0;
+string   g_todayJson    = "";     // history totals, recomputed only when needed
+int      g_todayCount   = -1;
+int      g_todayLogin   = 0;
+datetime g_todayFrom    = 0;
+uint     g_todayAt      = 0;
 
 //+------------------------------------------------------------------+
 string LoadKeyFile()
@@ -54,13 +63,13 @@ int OnInit()
      }
    g_serverOffset = InpServerGmtOffset * 3600;
    g_lastServer   = TimeCurrent();
-   int interval = MathMax(2, InpIntervalSec);
-   if(!EventSetTimer(interval))
+   int interval = (int)MathMax(500, MathMin(InpFastMs, InpIdleMs));
+   if(!EventSetMillisecondTimer(interval))
      {
       Print("MonitorEA: EventSetTimer failed, err=", GetLastError());
       return(INIT_FAILED);
      }
-   Print("MonitorEA started. Sending to ", InpUrl, " every ", interval, "s (read-only).");
+   Print("MonitorEA started. Sending to ", InpUrl, " every ", interval, " ms with open orders (read-only).");
    SendSnapshot();
    return(INIT_SUCCEEDED);
   }
@@ -76,6 +85,18 @@ void OnTick() { }   // work is done on the timer, independent of ticks
 
 void OnTimer()
   {
+   // Fast while orders are open, slow when idle (saves mobile data); at once when an
+   // order opens or closes. If the Pi is unreachable, try less often.
+   bool changed = (OrdersTotal() != g_lastOrders || MathAbs(AccountBalance() - g_lastBalance) >= 0.005);
+   uint wait = (OrdersTotal() > 0) ? (uint)MathMax(500, InpFastMs) : (uint)MathMax(500, InpIdleMs);
+   if(g_failStreak >= 3)
+     {
+      wait = (uint)MathMax(5000, InpIdleMs);
+      changed = false;
+     }
+   // 100 ms tolerance: the timer is not exact, do not skip a whole beat for it.
+   if(!changed && GetTickCount() - g_lastSend + 100 < wait)
+      return;
    SendSnapshot();
   }
 
@@ -127,6 +148,20 @@ datetime DayStartServer()
 string TodayJson()
   {
    datetime from = DayStartServer();
+   int count = OrdersHistoryTotal();
+   if(count == g_todayCount && from == g_todayFrom && AccountNumber() == g_todayLogin
+      && g_todayJson != "null" && GetTickCount() - g_todayAt < 60000)
+      return(g_todayJson);
+   g_todayJson  = BuildTodayJson(from);
+   g_todayCount = count;
+   g_todayFrom  = from;
+   g_todayLogin = AccountNumber();
+   g_todayAt    = GetTickCount();
+   return(g_todayJson);
+  }
+
+string BuildTodayJson(datetime from)
+  {
    // Local (GMT+InpDayGmtOffset) calendar day, for the week (Monday) and month starts.
    datetime local = (datetime)((long)from - g_serverOffset + InpDayGmtOffset * 3600);
    datetime weekFrom  = from - ((TimeDayOfWeek(local) + 6) % 7) * 86400;
@@ -253,8 +288,8 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.20\""
-      + ",\"interval\":" + IntegerToString(InpIntervalSec)
+      + "\"version\":\"1.30\""
+      + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
       + "}";
 
@@ -274,6 +309,9 @@ string BuildJson()
 //+------------------------------------------------------------------+
 void SendSnapshot()
   {
+   g_lastOrders  = OrdersTotal();
+   g_lastBalance = AccountBalance();
+   g_lastSend    = GetTickCount();
    string json = BuildJson();
 
    char data[];

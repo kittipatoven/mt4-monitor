@@ -19,6 +19,7 @@ SAFE, WATCH, DANGER = 0, 1, 2
 LEVEL_NAMES = ("SAFE", "WATCH", "DANGER")
 GAP_SECONDS = 60          # after a longer data gap, open orders are "already known", not new
 MIN_LOT_SAMPLES = 10      # do not judge lot sizes before seeing this many orders
+CLOCK_GRACE = 600         # the Pi has no RTC: after boot its clock can run behind until NTP syncs
 
 TEXT = {
     "lot_spike": ("Lot {lots:.2f} is {x:.1f}x the usual size", "ออเดอร์ {lots:.2f} lot ใหญ่กว่าปกติ {x:.1f} เท่า"),
@@ -109,6 +110,8 @@ class Tracker:
     def _reset(self, login):
         self.login = login
         self.day, self.max_dd, self.max_dd_at = None, 0.0, None
+        self.day_behind_since = None
+        self.held = None                              # (kind, text, level, shown since)
         self.known = set()
         self.lots = collections.deque(maxlen=50)
         self.new_times = collections.deque(maxlen=200)
@@ -124,6 +127,7 @@ class Tracker:
             self.login, self.day = s["login"], s["day"]
             self.max_dd, self.max_dd_at = float(s["max_dd"]), s["max_dd_at"]
             self.lots.extend(float(v) for v in s["lots"])
+            self.known = {int(t) for t in s.get("known", [])}
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -138,11 +142,27 @@ class Tracker:
             tmp = self._path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"login": self.login, "day": self.day, "max_dd": self.max_dd,
-                           "max_dd_at": self.max_dd_at, "lots": list(self.lots)}, f)
+                           "max_dd_at": self.max_dd_at, "lots": list(self.lots),
+                           "known": sorted(self.known)}, f)
             os.replace(tmp, self._path)
         except OSError as exc:
             log.warning("state not saved (kept in memory): %s", exc)
             self._path = None
+
+    def _new_day(self, day, now):
+        """True when the stored day must be replaced by `day`.
+
+        An earlier date right after a boot is a clock that has not synced yet, so it must
+        not wipe today's values. If it stays earlier, the stored day was the wrong one."""
+        if self.day is None or day > self.day:
+            self.day_behind_since = None
+            return True
+        if day == self.day:
+            self.day_behind_since = None
+            return False
+        if self.day_behind_since is None:
+            self.day_behind_since = now
+        return now - self.day_behind_since >= CLOCK_GRACE
 
     def update(self, data, now, wall=None):
         wall = time.localtime() if wall is None else wall
@@ -152,7 +172,7 @@ class Tracker:
             if login is not None and login != self.login:
                 self._reset(login)
             day = time.strftime("%Y-%m-%d", wall)
-            if day != self.day:
+            if self._new_day(day, now):
                 self.day, self.max_dd, self.max_dd_at, self._dirty = day, 0.0, None, True
             dd = drawdown_pct(acc)
             if dd > self.max_dd + 0.005:
@@ -171,7 +191,8 @@ class Tracker:
                             self.spikes[ticket] = (o["lots"], o["lots"] / usual)
                 self.lots.append(o["lots"])
                 self._dirty = True
-            self.known = set(market)
+            if self.known != set(market):
+                self.known, self._dirty = set(market), True
             self.spikes = {t: v for t, v in self.spikes.items() if t in market}
             self.last = now
             self._save(now)
@@ -183,8 +204,21 @@ class Tracker:
             spike = max(self.spikes.values(), key=lambda v: v[1], default=None)
             burst = sum(1 for t in self.new_times if now - t <= config.BURST_SECONDS)
         r = risk(data)
+        kind, text, level = self._headline(data, hist, now, r, spike, burst, thai)
         return {"risk": r, "max_dd": max_dd, "max_dd_at": max_at,
-                "headline": self._headline(data, hist, now, r, spike, burst, thai)}
+                "headline": self._hold(kind, text, level, now)}
+
+    def _hold(self, kind, text, level, now):
+        """Keep a message long enough to read. Danger always shows at once, the same kind of
+        message keeps its numbers current, and order-count messages never outlive the facts."""
+        with self._lock:
+            h = self.held
+            if h and h[0] == kind:
+                self.held = (kind, text, level, h[3])
+            elif (h is None or level == DANGER or h[0] in ("idle", "open")
+                  or now - h[3] >= config.HEADLINE_SECONDS):
+                self.held = (kind, text, level, now)
+            return self.held[1], self.held[2]
 
     @staticmethod
     def _headline(data, hist, now, r, spike, burst, thai):
@@ -192,32 +226,32 @@ class Tracker:
         def part(level, prefix):
             for key, _, _, lv, value in r["parts"]:
                 if lv == level:
-                    return say(f"{prefix}_{key}", thai, v=value), level
+                    return f"{prefix}_{key}", say(f"{prefix}_{key}", thai, v=value), level
             return None
         hit = part(DANGER, "danger")
         if hit:
             return hit
         if spike:
-            return say("lot_spike", thai, lots=spike[0], x=spike[1]), WATCH
+            return "lot_spike", say("lot_spike", thai, lots=spike[0], x=spike[1]), WATCH
         if config.BURST_ORDERS > 0 and burst >= config.BURST_ORDERS:
-            return say("burst", thai, n=burst, m=config.BURST_SECONDS // 60), WATCH
+            return "burst", say("burst", thai, n=burst, m=config.BURST_SECONDS // 60), WATCH
         move = steady_move(hist, now)
         if move < 0 and data["account"]["profit"] < 0:
-            return say("falling", thai), WATCH
+            return "falling", say("falling", thai), WATCH
         hit = part(WATCH, "watch")
         if hit:
             return hit
         if move > 0:
-            return say("rising", thai), SAFE
+            return "rising", say("rising", thai), SAFE
         today = data.get("today") or {}
         days = today.get("days")
         if days and any(days[:-1]):
             if days[-1] > 0 and days[-1] > max(days[:-1]):
-                return say("best_day", thai), SAFE
+                return "best_day", say("best_day", thai), SAFE
             if days[-1] < 0 and days[-1] < min(days[:-1]):
-                return say("worst_day", thai), WATCH
+                return "worst_day", say("worst_day", thai), WATCH
         decided = today.get("wins", 0) + today.get("losses", 0)
         if decided >= 3:
-            return say("win_rate", thai, w=today["wins"], n=decided, p=today["wins"] / decided * 100), SAFE
+            return "win_rate", say("win_rate", thai, w=today["wins"], n=decided, p=today["wins"] / decided * 100), SAFE
         n = sum(1 for o in data.get("orders", []) if o["type"] in (0, 1))
-        return (say("open", thai, n=n) if n else say("idle", thai)), SAFE
+        return ("open", say("open", thai, n=n), SAFE) if n else ("idle", say("idle", thai), SAFE)
