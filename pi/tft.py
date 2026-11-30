@@ -453,7 +453,9 @@ def render_all(data, age, tick, trend=0, chart=None, sysinfo=None, ins=None):
     if sysinfo.get("temp") is not None:
         parts.append(f"{sysinfo['temp']:.0f}°C")
     foot = "   ·   ".join(parts)
-    d.text((14, 301), foot, font=fit_font(d, foot, "regular", 12, W - 28, 9), fill=MUTED)
+    d.text((14, 301), foot, font=fit_font(d, foot, "regular", 12, W - 28 - 70, 8), fill=MUTED)
+    power_icon(d, W - 70, 309, 5, MUTED)              # reminder: hold opens the power menu
+    d.text((W - 14, 309), "hold 3s", font=font("regular", 11), fill=MUTED, anchor="rm")
     return im
 
 
@@ -588,7 +590,50 @@ def render_message(title, sub="", colour=TEXT):
     return im
 
 
-# --- Touch: a tap anywhere = next page -----------------------------------
+def power_icon(d, cx, cy, r, colour, width=2):
+    d.arc((cx - r, cy - r, cx + r, cy + r), -50, 230, fill=colour, width=width)
+    d.line((cx, cy - r - 1, cx, cy - 1), fill=colour, width=width)
+
+
+def text_font(text, size):
+    """Thai text needs its own font; everything else uses the normal bold one."""
+    return font("thai" if any("\u0e00" <= ch <= "\u0e7f" for ch in text) else "bold", size)
+
+
+def render_power_menu(items, index, thai):
+    """items: (action, English, Thai). A tap moves the selection, a hold confirms it."""
+    im, d = new_page()
+    power_icon(d, 34, 26, 11, TEXT, 3)
+    title = "เมนูเปิด/ปิด" if thai else "POWER"
+    d.text((56, 26), title, font=text_font(title, 20), fill=TEXT, anchor="lm")
+    colours = {"cancel": GREEN, "screen_off": BLUE, "reboot": AMBER, "poweroff": RED}
+    for i, (action, en, th) in enumerate(items):
+        y, c, on = 52 + i * 55, colours[action], i == index
+        d.rounded_rectangle((14, y, W - 14, y + 48), radius=10, fill=tuple(v // 4 for v in c) if on else CARD,
+                            outline=c if on else LINE, width=3 if on else 1)
+        d.ellipse((32, y + 17, 46, y + 31), fill=c if on else None, outline=c, width=2)
+        text = th if thai else en
+        d.text((64, y + 24), text, font=text_font(text, 20), fill=TEXT if on else MUTED, anchor="lm")
+    hint = "แตะ = เลื่อน   ·   กดค้าง 3 วินาที = ยืนยัน" if thai else "tap = next   ·   hold 3 seconds = confirm"
+    d.text((W // 2, 296), hint, font=text_font(hint, 15), fill=MUTED, anchor="mm")
+    return im
+
+
+def render_goodbye(action, thai):
+    """Last picture before a restart / shutdown; it stays on the panel after the Pi stops."""
+    im, d = new_page()
+    off = action == "poweroff"
+    lines = {("poweroff", True): ("กำลังปิดเครื่อง", "รอไฟเขียวบนบอร์ดหยุดกะพริบ", "แล้วรออีก 15 วินาทีก่อนถอดปลั๊ก"),
+             ("poweroff", False): ("Shutting down", "Wait until the green light stops blinking,", "then 15 more seconds before unplugging"),
+             ("reboot", True): ("กำลังรีสตาร์ต", "จอจะกลับมาเองในราว 1 นาที", ""),
+             ("reboot", False): ("Restarting", "The screen comes back in about a minute", "")}[(action, bool(thai))]
+    power_icon(d, W // 2, 82, 30, RED if off else AMBER, 5)
+    for text, y, size, colour in ((lines[0], 152, 30, TEXT), (lines[1], 204, 18, MUTED), (lines[2], 232, 18, MUTED)):
+        d.text((W // 2, y), text, font=text_font(text, size), fill=colour, anchor="mm")
+    return im
+
+
+# --- Touch: tap = next page, hold = power menu -----------------------------
 def find_touch_device():
     """/dev/input/eventN of the touch controller (ADS7846/XPT2046), or None."""
     try:
@@ -605,34 +650,32 @@ def find_touch_device():
     return None
 
 
-def watch_touch(on_tap, stop_event, device=None):
-    """Call on_tap() once per finger-down (BTN_TOUCH press). Runs until stop_event."""
+def watch_touch(emit, stop_event, device=None):
+    """Call emit("tap") or emit("hold") for each touch. Runs until stop_event."""
     import select
     import struct
+    from power import Gesture
     fmt = "llHHi"                       # struct input_event (native long size)
     size = struct.calcsize(fmt)
     EV_KEY, BTN_TOUCH = 0x01, 0x14a
-    last = 0.0
     while not stop_event.is_set():
         dev = device or find_touch_device()
         if not dev:
             stop_event.wait(10)
             continue
         try:
+            g = Gesture(emit)
             with open(dev, "rb", buffering=0) as f:
                 while not stop_event.is_set():
-                    r, _, _ = select.select([f], [], [], 1.0)
-                    if not r:
-                        continue
-                    data = f.read(size)
-                    if len(data) < size:
-                        break
-                    _, _, typ, code, value = struct.unpack(fmt, data)
-                    if typ == EV_KEY and code == BTN_TOUCH and value == 1:
-                        now = time.monotonic()
-                        if now - last > 0.4:          # ignore bounce
-                            last = now
-                            on_tap()
+                    r, _, _ = select.select([f], [], [], 0.04 if g.active else 1.0)
+                    if r:
+                        data = f.read(size)
+                        if len(data) < size:
+                            break
+                        _, _, typ, code, value = struct.unpack(fmt, data)
+                        if typ == EV_KEY and code == BTN_TOUCH:
+                            (g.press if value else g.release)(time.monotonic())
+                    g.poll(time.monotonic())
         except OSError:
             stop_event.wait(5)
 

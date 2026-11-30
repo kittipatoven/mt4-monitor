@@ -1,0 +1,8 @@
+[Unit]
+Description=MT4 Trading Monitor - watch for a touch screen power request
+
+[Path]
+PathExists=/run/mt4-monitor/power
+
+[Install]
+WantedBy=multi-user.target
