@@ -11,12 +11,15 @@ import collections
 import hmac
 import json
 import logging
+import math
+import os
 import threading
 import time
 
 from flask import Flask, jsonify, request
 
 import config
+import insights
 from lcd import (BIG_A, BIG_B, BIG_C, CHECK, CROSS, DOT, DOWN, FULL, HALF, HEART, SPARK, TDN,
                  TUP, UP, ConsoleLcd, I2CLcd)
 
@@ -33,6 +36,7 @@ _state = {"data": None, "received_at": None, "updates": 0,
 # (time, equity, P/L) samples for the sparkline and trend arrow; ~2 h at one per 5 s.
 _history = collections.deque(maxlen=1500)
 ACCOUNT_NOTICE_SECONDS = 10
+_tracker = insights.Tracker(os.path.join(config.STATE_DIR, "day.json") if config.STATE_DIR else None)
 
 
 def set_snapshot(data, now=None):
@@ -52,6 +56,10 @@ def set_snapshot(data, now=None):
         _state["received_at"] = now
         _state["updates"] += 1
         _history.append((now, acc["equity"], acc["profit"]))
+    try:
+        _tracker.update(data, now)
+    except Exception:                        # the summary must never break data intake
+        log.exception("insights update failed")
 
 
 def account_notice(now):
@@ -80,6 +88,8 @@ def get_history():
 # ---------------------------------------------------------------------------
 def _num(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError
+    if not math.isfinite(value):             # JSON NaN / Infinity
         raise ValueError
     return float(value)
 
@@ -127,7 +137,17 @@ def validate(payload):
         if not isinstance(today, dict):
             return None, "'today' must be an object"
         try:
-            payload["today"] = {"profit": _num(today.get("profit")), "closed": int(_num(today.get("closed", 0)))}
+            clean = {"profit": _num(today.get("profit")), "closed": int(_num(today.get("closed", 0)))}
+            if "days" in today:              # MonitorEA 1.20+: statistics
+                days = today["days"]
+                if not isinstance(days, list) or len(days) != 7:
+                    raise ValueError
+                clean["days"] = [_num(v) for v in days]
+                for key in ("best", "worst", "week", "month"):
+                    clean[key] = _num(today.get(key))
+                for key in ("wins", "losses"):
+                    clean[key] = int(_num(today.get(key)))
+            payload["today"] = clean
         except (TypeError, ValueError):
             return None, "today fields invalid"
 
@@ -451,9 +471,12 @@ def build_tft_frames(data, received_at, now, tick, hist, ws, notice):
     has_orders = bool(data.get("orders"))
     trend, chart = trend_sign(hist, now, pl), equity_points(hist, now)
     if config.TFT_LAYOUT == "all":
-        # One page with everything; alerts interleave; dashboard/orders only by tapping (None = tap-only)
-        main_page = (tft.render_all(data, age, tick, trend, chart, sysinfo()), config.BIG_SECONDS)
-        extra = [(tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
+        # One page with everything; alerts interleave; the rest only by tapping (None = tap-only)
+        thai = config.LANG == "th" and tft.has_thai()
+        ins = _tracker.view(data, hist, now, thai)
+        main_page = (tft.render_all(data, age, tick, trend, chart, sysinfo(), ins), config.BIG_SECONDS)
+        extra = [(tft.render_stats(data, age, tick, ins), None),
+                 (tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
         if has_orders:
             extra.append((tft.render_orders(data, age, tick, 0, 1), None))
         return [main_page] + [(a, P) for a in alerts] + extra
