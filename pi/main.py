@@ -35,7 +35,9 @@ _state = {"data": None, "received_at": None, "updates": 0,
           "login": None, "login_changed_at": None}
 # (time, equity, P/L) samples for the sparkline and trend arrow; ~2 h at one per 5 s.
 _history = collections.deque(maxlen=1500)
+HISTORY_STEP = 4.5                           # keep one sample per ~5 s even when data comes faster
 ACCOUNT_NOTICE_SECONDS = 10
+_redraw = threading.Event()                  # new data or a tap: draw the TFT now
 _tracker = insights.Tracker(os.path.join(config.STATE_DIR, "day.json") if config.STATE_DIR else None)
 
 
@@ -55,11 +57,13 @@ def set_snapshot(data, now=None):
         _state["data"] = data
         _state["received_at"] = now
         _state["updates"] += 1
-        _history.append((now, acc["equity"], acc["profit"]))
+        if not _history or now - _history[-1][0] >= HISTORY_STEP:
+            _history.append((now, acc["equity"], acc["profit"]))
     try:
         _tracker.update(data, now)
     except Exception:                        # the summary must never break data intake
         log.exception("insights update failed")
+    _redraw.set()
 
 
 def account_notice(now):
@@ -442,59 +446,67 @@ def trend_sign(hist, now, pl, window=30):
 
 
 def build_tft_frames(data, received_at, now, tick, hist, ws, notice):
-    """Return [(image, seconds)] for the TFT, mirroring the 1602 logic."""
+    """Return [(draw, seconds)] for the TFT, mirroring the 1602 logic.
+
+    `draw()` makes the image, so only the page that is actually shown gets rendered."""
     import tft
     P = config.PAGE_SECONDS
     if ws.get("mode") in ("setup", "connecting") or (
             ws.get("mode") == "connected" and time.time() < float(ws.get("until") or 0)):
-        return [(tft.render_wifi(ws, tick), P)]
+        return [(lambda: tft.render_wifi(ws, tick), P)]
     if notice:
-        return [(tft.render_message("NEW ACCOUNT", notice[1], tft.GREEN), P)]
+        return [(lambda: tft.render_message("NEW ACCOUNT", notice[1], tft.GREEN), P)]
     if data is None:
-        return [(tft.render_message("MT4 MONITOR", "Waiting for MT4..."), P)]
+        return [(lambda: tft.render_message("MT4 MONITOR", "Waiting for MT4..."), P)]
     age = max(0, int(now - received_at))
     acc = data["account"]
     if age > config.STALE_SECONDS:
-        return [(tft.render_alert("MT4 NO DATA", f"No update for {age} seconds",
-                                  f"Last: Balance {tft.money(acc['balance'])}  Equity {tft.money(acc['equity'])}"), P)]
+        return [(lambda: tft.render_alert(
+            "MT4 NO DATA", f"No update for {age} seconds",
+            f"Last: Balance {tft.money(acc['balance'])}  Equity {tft.money(acc['equity'])}"), P)]
     alerts = []
     term = data.get("terminal", {})
     if term.get("connected") is False:
-        alerts.append(tft.render_alert("BROKER DISCONNECTED", "MT4 lost its connection to the broker"))
+        alerts.append(lambda: tft.render_alert("BROKER DISCONNECTED", "MT4 lost its connection to the broker"))
     if term.get("trade_allowed") is False:
-        alerts.append(tft.render_alert("AUTOTRADING IS OFF", "Turn the AutoTrading button back on in MT4",
-                                       level="warning"))
+        alerts.append(lambda: tft.render_alert("AUTOTRADING IS OFF", "Turn the AutoTrading button back on in MT4",
+                                               level="warning"))
     bal, pl = acc["balance"], acc["profit"]
     dd = -pl / bal * 100 if bal > 0 else 0.0
     if config.DD_ALERT_PCT > 0 and dd >= config.DD_ALERT_PCT:
-        alerts.append(tft.render_alert(f"DRAWDOWN -{dd:.1f}%", f"Floating P/L {tft.signed(pl)}"))
+        alerts.append(lambda: tft.render_alert(f"DRAWDOWN -{dd:.1f}%", f"Floating P/L {tft.signed(pl)}"))
     has_orders = bool(data.get("orders"))
     trend, chart = trend_sign(hist, now, pl), equity_points(hist, now)
     if config.TFT_LAYOUT == "all":
         # One page with everything; alerts interleave; the rest only by tapping (None = tap-only)
         thai = config.LANG == "th" and tft.has_thai()
         ins = _tracker.view(data, hist, now, thai)
-        main_page = (tft.render_all(data, age, tick, trend, chart, sysinfo(), ins), config.BIG_SECONDS)
-        extra = [(tft.render_stats(data, age, tick, ins), None),
-                 (tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
+        main_page = (lambda: tft.render_all(data, age, tick, trend, chart, sysinfo(), ins), config.BIG_SECONDS)
+        extra = [(lambda: tft.render_stats(data, age, tick, ins), None),
+                 (lambda: tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
         if has_orders:
-            extra.append((tft.render_orders(data, age, tick, 0, 1), None))
+            extra.append((lambda: tft.render_orders(data, age, tick, 0, 1), None))
         return [main_page] + [(a, P) for a in alerts] + extra
     count = 2 if has_orders else 1
-    pages = [(tft.render_dashboard(data, age, tick, trend, chart, 0, count), config.BIG_SECONDS)]
+    pages = [(lambda: tft.render_dashboard(data, age, tick, trend, chart, 0, count), config.BIG_SECONDS)]
     if has_orders:
-        pages.append((tft.render_orders(data, age, tick, 1, count), config.PAGE_SECONDS))
+        pages.append((lambda: tft.render_orders(data, age, tick, 1, count), config.PAGE_SECONDS))
     return [(a, P) for a in alerts] + pages
 
 
-_SYSINFO = {"at": -1e9, "info": {}}
+_SYSINFO = {"at": -1e9, "info": {}, "busy": False}
 
 
 def sysinfo():
-    """Pi Wi-Fi name/signal, IP and CPU temperature for the TFT footer (cached 15 s)."""
-    now = time.monotonic()
-    if now - _SYSINFO["at"] < 15:
-        return _SYSINFO["info"]
+    """Footer info, refreshed every 15 s in the background so a slow nmcli never delays a frame."""
+    if not _SYSINFO["busy"] and time.monotonic() - _SYSINFO["at"] >= 15:
+        _SYSINFO["busy"] = True
+        threading.Thread(target=_refresh_sysinfo, daemon=True).start()
+    return _SYSINFO["info"]
+
+
+def _refresh_sysinfo():
+    """Pi Wi-Fi name/signal, IP and CPU temperature."""
     import re
     import socket
     import subprocess
@@ -521,19 +533,21 @@ def sysinfo():
             info["temp"] = int(f.read().strip()) / 1000
     except Exception:
         pass
-    _SYSINFO.update(at=now, info=info)
-    return info
+    _SYSINFO.update(at=time.monotonic(), info=info, busy=False)
 
 
 def tft_loop(stop_event):
-    """1 frame per second to the TFT framebuffer (or a PNG when previewing)."""
+    """Draw when data arrives or the screen is tapped, and at least once a second."""
     import tft
     out = None
     index, page_started, tick = 0, 0.0, 0
     hold_until = 0.0                    # after a tap, stay on the chosen page a while
     tapped = threading.Event()
     if not config.TFT_PREVIEW:
-        threading.Thread(target=tft.watch_touch, args=(tapped.set, stop_event),
+        def on_tap():
+            tapped.set()
+            _redraw.set()
+        threading.Thread(target=tft.watch_touch, args=(on_tap, stop_event),
                          daemon=True).start()
     while not stop_event.is_set():
         try:
@@ -555,7 +569,7 @@ def tft_loop(stop_event):
                 index, page_started = (index + 1) % len(frames), now
                 while frames[index][1] is None:       # tap-only pages are skipped when rotating
                     index = (index + 1) % len(frames)
-            out.show(frames[index][0])
+            out.show(frames[index][0]())
             tick += 1
         except OSError as exc:  # framebuffer missing (driver not loaded yet): retry
             log.warning("TFT error: %s (retrying)", exc)
@@ -563,7 +577,8 @@ def tft_loop(stop_event):
             stop_event.wait(5)
         except Exception:
             log.exception("TFT render failed")
-        tapped.wait(1)                                # wake early on a tap
+        _redraw.wait(1)                               # wake early on new data or a tap
+        _redraw.clear()
 
 
 def boot_animation(lcd, stop_event):
