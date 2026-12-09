@@ -98,6 +98,10 @@ def merge_chart(data, old):
             cur = bars[start] = [start, last, max(last, bid), min(last, bid), bid]
         cur[2], cur[3], cur[4] = max(cur[2], bid), min(cur[3], bid), bid
     ch["bars"] = [bars[t] for t in sorted(bars)][-200:]
+    spreads = (prev.get("spreads") or [])[-299:] if prev.get("symbol") == ch["symbol"] else []
+    spreads.append(ch["ask"] - ch["bid"])             # recent spreads: a wide one stands out
+    ch["spreads"] = spreads
+    ch["spread_usual"] = sorted(spreads)[len(spreads) // 2] if len(spreads) >= 30 else None
     if "objects" not in ch:                      # sent only when they change: keep the last ones
         same = prev.get("symbol") == ch["symbol"]
         ch["objects"] = prev.get("objects", []) if same else []

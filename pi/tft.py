@@ -696,6 +696,55 @@ def draw_objects(im, box, bars, objects, X, Y, slot, step):
     return paste(layer_b), paste(layer_f)
 
 
+def news_items(ch, thai):
+    """Upcoming items the EA writes beyond the last candle (news): [(text, minutes left, colour)].
+
+    The EA places a news text near, not at, its time, so the clock time written in the text
+    (local time) wins, on the day closest to where the text sits."""
+    last = ch["bars"][-1][0] if ch.get("bars") else 0
+    now, tz = ch.get("server_time") or last, ch.get("tz", 0)
+    out = []
+    for o in ch.get("objects") or []:
+        if o[0] != "x" or not last or o[1] <= last + 60 or not o[3].strip():
+            continue
+        text, at = o[3].strip(), o[1] + tz
+        m = re.search(r"(\d{1,2}):(\d{2})\s*$", text)
+        if m:
+            day = at - at % 86400
+            want = day + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+            at = min((want - 86400, want, want + 86400), key=lambda c: abs(c - at))
+        out.append((text, max(0, int(at - (now + tz)) // 60), o[4], o[1], o[2]))
+    out.sort(key=lambda x: (x[1], x[3], x[4]))
+    return [(t, m, c) for t, m, c, _, _ in out]
+
+
+def minutes_text(mins, thai):
+    return f"อีก {mins // 60} ชม. {mins % 60} นาที" if thai else f"in {mins // 60} h {mins % 60} min"
+
+
+def grid_next(ch, orders):
+    """Where the EA's next order would open: the first of its evenly spaced level lines past the
+    furthest open order (exact), else the average spacing of the open orders added once (~)."""
+    for side in (1, 0):                              # SELL baskets add above, BUY baskets below
+        prices = sorted(o["open_price"] for o in orders if o["type"] == side and o.get("open_price"))
+        if not prices:
+            continue
+        steps = [b - a for a, b in zip(prices, prices[1:])]
+        step = sum(steps) / len(steps) if steps else 0.0
+        last = prices[-1] if side == 1 else prices[0]
+        sign = 1 if side == 1 else -1
+        lines = sorted((o[1] for o in ch.get("objects") or [] if o[0] == "h" and not o[4] and (o[1] - last) * sign > 0),
+                       key=lambda p: abs(p - last))
+        for p in lines:
+            gap = abs(p - last)
+            others = [q for q in lines if q != p and abs(abs(q - p) - gap) <= max(gap * .05, 1e-9)]
+            if others and (not step or abs(gap - step) <= step * .25):   # part of an even ladder
+                return p, True, side
+        if step:
+            return last + sign * step, False, side
+    return None
+
+
 def render_panel(data, age, tick, ins):
     """Tap page: text the trading EA writes on its chart that the price chart cannot place:
     labels (status, buttons) and texts beyond the last candle, such as upcoming news."""
@@ -704,24 +753,8 @@ def render_panel(data, age, tick, ins):
     ch = data.get("chart") or {}
     labels = [l for l in ch.get("labels") or [] if len(l[3].strip()) > 2]          # drop icons such as "+"
     last = ch["bars"][-1][0] if ch.get("bars") else 0
-    future = sorted((o for o in ch.get("objects") or [] if o[0] == "x" and last and o[1] > last + 60 and o[3].strip()),
-                    key=lambda o: (o[1], o[2]))
     thai = has_thai()
-    now = ch.get("server_time") or last
-
-    def left(text, t):
-        """"in 11 h 14 min". The EA places a news text near, not at, its time, so the clock time
-        written in the text (local time) wins, on the day closest to where the text sits."""
-        tz = ch.get("tz", 0)
-        at = t + tz                                   # where the text sits, local time
-        m = re.search(r"(\d{1,2}):(\d{2})\s*$", text)
-        if m:
-            day = at - at % 86400
-            want = day + int(m.group(1)) * 3600 + int(m.group(2)) * 60
-            at = min((want - 86400, want, want + 86400), key=lambda c: abs(c - at))
-        mins = max(0, int(at - (now + tz)) // 60)
-        return (f"อีก {mins // 60} ชม. {mins % 60} นาที" if thai else f"in {mins // 60} h {mins % 60} min")
-    labels += [[0, 10_000 + i * 20, 0, f"{o[3].strip()}   ·   {left(o[3].strip(), o[1])}", o[4]] for i, o in enumerate(future)]
+    labels += [[0, 10_000 + i * 20, 0, f"{t}   ·   {minutes_text(m, thai)}", c] for i, (t, m, c) in enumerate(news_items(ch, thai))]
     card(d, (14, 40, W - 14, 284), radius=8)
     t = "ข่าวและข้อความจาก EA" if thai else "NEWS AND TEXT FROM THE EA"
     d.text((24, 45), t, font=text_font(t, 12), fill=MUTED)
@@ -778,6 +811,23 @@ def render_price(data, age, tick, ins):
     orders = [o for o in data.get("orders", []) if o["symbol"] == sym and o["type"] in (0, 1)]
     tags, info, pivots = chart_levels(ch, orders, fmt)
     risks = risk_levels(ch, data["account"], orders, (bid + ask) / 2)
+    if ch.get("range"):
+        hi0, lo0 = ch["range"]
+        tags += [(hi0, ("สูงวันนี้ " if thai else "Hi ") + fmt(hi0), (120, 200, 255)),
+                 (lo0, ("ต่ำวันนี้ " if thai else "Lo ") + fmt(lo0), (120, 200, 255))]
+    nxt = grid_next(ch, orders)
+    if nxt:
+        tags.append((nxt[0], ("ไม้ถัดไป " if thai else "Next ") + ("" if nxt[1] else "~") + fmt(nxt[0]), (200, 150, 255)))
+    acc = data["account"]
+    if info:                                          # equity and the distance to the next order, in the summary
+        text, pl = info
+        text += f"  ·  Eq {acc['equity']:,.0f}"
+        if nxt:                                       # how far the price must still go for the next order
+            away = (nxt[0] - ask) if nxt[2] == 1 else (bid - nxt[0])
+            text += ("  ·  ไม้ถัดไป " if thai else "  ·  next ") + f"{away:+,.{min(digits, 2)}f}"
+        info = (text, pl)
+    else:
+        info = (f"Equity {acc['equity']:,.2f}", 0.0)
 
     # header
     d.text((10, 45), sym, font=font("bold", 14), fill=TEXT, anchor="lm")
@@ -787,8 +837,10 @@ def render_price(data, age, tick, ins):
     if ch.get("atr") and ch.get("range"):                # how far the day has already moved
         moved = ch["range"][0] - ch["range"][1]
         pct = moved / ch["atr"] * 100
-        txt = f"ATR {ch['atr']:,.{min(digits, 2)}f} · {'วันนี้' if thai else 'today'} {moved:,.{min(digits, 2)}f} ({pct:.0f}%)"
-        d.text((x, 46), txt, font=text_font(txt, 11), fill=AMBER if pct >= 100 else MUTED, anchor="lm")
+        atr_text = f"ATR {ch['atr']:,.{min(digits, 2)}f} · {'วันนี้' if thai else 'today'} {moved:,.{min(digits, 2)}f} ({pct:.0f}%)"
+        atr_colour = AMBER if pct >= 100 else MUTED
+    else:
+        atr_text = ""
     gap = ask - bid
     spread = f"{gap:.2f}" if digits <= 3 else f"{gap / (10 ** -digits * 10):.1f}p"
     step = bars[-1][0] - bars[-2][0] if len(bars) > 1 else 60
@@ -797,8 +849,17 @@ def render_price(data, age, tick, ins):
         rest = int(bars[-1][0] + step - ch["server_time"])
         if 0 <= rest <= step:
             left = ("แท่งปิดใน " if thai else "bar ") + f"{rest // 60}:{rest % 60:02d}"
+    usual = ch.get("spread_usual")                   # median of recent spreads, kept by the Pi
+    wide = bool(usual) and gap > usual * 2 and gap - usual > 10 ** -digits * 5
+    if wide:
+        spread += (f" กว้าง ×{gap / usual:.0f}" if thai else f" wide ×{gap / usual:.0f}")
     head = f"spread {spread}" + (f"   ·   {left}" if left else "")
-    d.text((W - 10, 45), head, font=text_font(head, 11), fill=MUTED, anchor="rm")
+    d.text((W - 10, 45), head, font=text_font(head, 11), fill=RED if wide else MUTED, anchor="rm")
+    if atr_text:                                     # fits between the symbol and the right-hand text
+        room = W - 10 - text_w(d, head, text_font(head, 11)) - 12 - x
+        if room > 40:
+            kind = "thai" if re.search("[฀-๿]", atr_text) else "bold"
+            d.text((x, 46), atr_text, font=fit_font(d, atr_text, kind, 11, room, 7), fill=atr_colour, anchor="lm")
 
     # plot area and price scale
     x0, y0, x1, y1 = 6, 56, W - 96, H - 14
@@ -907,12 +968,13 @@ def render_price(data, age, tick, ins):
         live = label == fmt(bid)
         d.rounded_rectangle((x1 + 2, y - 7, W - 2, y + 7), radius=3, fill=TEXT if live else tuple(a // 3 for a in c),
                             outline=None if live else c)
-        d.text((x1 + 6, y), label, font=f, fill=BG if live else TEXT, anchor="lm")
+        d.text((x1 + 6, y), label, font=f if live else fit_font(d, label, "thai" if re.search("[\u0e00-\u0e7f]", label) else "bold", 9, W - x1 - 10, 7),
+               fill=BG if live else TEXT, anchor="lm")
     d.line((x1 - 6, Y(bid), x1, Y(bid)), fill=TEXT, width=2)
 
     if info:                                         # order summary, like the EA's box near the price
         text, pl = info
-        f, f2 = font("bold", 11), font("bold", 10)
+        f, f2 = text_font(text, 11), font("bold", 10)
         ladder = "   ".join(f"{label} @ {fmt(v)}" for v, label in risks)
         w = max(text_w(d, text, f), text_w(d, ladder, f2) if ladder else 0) + 14
         h = 34 if ladder else 18
@@ -921,6 +983,16 @@ def render_price(data, age, tick, ins):
         d.text((x0 + 11, y0 + 13), text, font=f, fill=TEXT, anchor="lm")
         if ladder:                                   # where the price would hurt: danger, double danger, stop-out
             d.text((x0 + 11, y0 + 29), ladder, font=f2, fill=(255, 150, 150), anchor="lm")
+    news = news_items(ch, thai)
+    if news:                                         # the next news, like the EA's bottom box
+        text, mins, _ = news[0]
+        line = ("ข่าว " if thai else "News ") + f"{text} · {minutes_text(mins, thai)}"
+        f = text_font(line, 11)
+        w = min(text_w(d, line, f) + 14, x1 - x0 - 150)
+        c = RED if mins <= 15 else AMBER if mins <= 60 else TEXT
+        d.rounded_rectangle((x0 + 4, y1 - 40, x0 + 4 + w, y1 - 22), radius=4, fill=(28, 34, 46), outline=c if mins <= 60 else LINE)
+        d.text((x0 + 11, y1 - 31), line, font=fit_font(d, line, "thai" if re.search("[\u0e00-\u0e7f]", line) else "bold", 11, w - 12, 8),
+               fill=c, anchor="lm")
     for i in (0, len(bars) // 3, 2 * len(bars) // 3, len(bars) - 1):
         t = time.strftime("%H:%M", time.gmtime(bars[i][0] + ch.get("tz", 0)))
         d.text((X(i), H - 2), t, font=font("regular", 9), fill=MUTED, anchor="mb")
