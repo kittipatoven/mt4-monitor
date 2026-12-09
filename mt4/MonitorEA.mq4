@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.40"
+#property version   "1.41"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -267,6 +267,8 @@ string BuildTodayJson(datetime from)
 //+------------------------------------------------------------------+
 string ChartJson()
   {
+   // Without this, MT4 hands an EA stale candles of other symbols (seen live: minutes behind).
+   RefreshRates();
    string sym = "";
    double most = 0.0;
    for(int i = OrdersTotal() - 1; i >= 0; i--)
@@ -410,7 +412,7 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.40\""
+      + "\"version\":\"1.41\""
       + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
       + ",\"stats_magic\":" + IntegerToString(InpStatsMagic)
