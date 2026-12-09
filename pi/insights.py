@@ -34,6 +34,7 @@ TEXT = {
     "rising": ("Equity rising for 5 min", "พอร์ตเพิ่มขึ้นต่อเนื่อง 5 นาที"),
     "best_day": ("Best day of the last 7", "กำไรวันนี้สูงสุดใน 7 วัน"),
     "worst_day": ("Worst day of the last 7", "วันนี้ขาดทุนมากสุดใน 7 วัน"),
+    "bad_hour": ("{h}:00 is often a losing hour ({v:+,.2f} in 30 days)", "ช่วง {h}:00 มักขาดทุน (30 วัน {v:+,.2f})"),
     "win_rate": ("Won {w} of {n} today ({p:.0f}%)", "วันนี้ชนะ {w} จาก {n} ออเดอร์ ({p:.0f}%)"),
     "open": ("{n} open orders, nothing unusual", "เปิดอยู่ {n} ออเดอร์ ปกติดี"),
     "idle": ("No open orders", "ไม่มีออเดอร์เปิดอยู่"),
@@ -263,6 +264,11 @@ class Tracker:
                 return "best_day", say("best_day", thai), SAFE
             if days[-1] < 0 and days[-1] < min(days[:-1]):
                 return "worst_day", say("worst_day", thai), WATCH
+        st = today.get("month_stats") or {}
+        if st.get("hours"):                  # this hour of the day has lost money over 30 days
+            h = time.localtime().tm_hour
+            if st["hour_n"][h] >= 5 and st["hours"][h] < 0:
+                return "bad_hour", say("bad_hour", thai, h=h, v=st["hours"][h]), SAFE
         decided = today.get("wins", 0) + today.get("losses", 0)
         if decided >= 3:
             return "win_rate", say("win_rate", thai, w=today["wins"], n=decided, p=today["wins"] / decided * 100), SAFE

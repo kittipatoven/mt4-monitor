@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.41"
+#property version   "1.45"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -48,6 +48,9 @@ datetime g_chartBar     = 0;
 uint     g_chartAt      = 0;
 int      g_closedCount  = -1;     // closed-order markers, rebuilt when the history changes
 string   g_closedJson   = "[]";
+string   g_objInfo      = "";     // what ObjectsJson found, sent in "monitor" for diagnosis
+string   g_objJson      = "";     // objects another EA drew on the symbol's chart, sent when they change
+uint     g_objAt        = 0;
 
 //+------------------------------------------------------------------+
 string LoadKeyFile()
@@ -121,7 +124,7 @@ string JsonEscape(string s)
       if(c == '"')       out += "\\\"";
       else if(c == '\\') out += "\\\\";
       else if(c < 32)    out += " ";
-      else if(c > 126)   out += "?";          // keep payload plain ASCII
+      else if(c > 126)   out += "\\u" + StringFormat("%04x", c);   // Thai and other text, still plain ASCII
       else               out += ShortToString(c);
      }
    return(out);
@@ -180,6 +183,10 @@ string BuildTodayJson(datetime from)
    ArrayInitialize(days, 0.0);            // days[6] = today, days[0] = six days ago
    ArrayInitialize(days30, 0.0);          // days30[29] = today
    ArrayInitialize(weeks, 0.0);           // weeks[7] = this week (from Monday)
+   double hours[24];                      // last 30 days by local (GMT+InpDayGmtOffset) hour of closing
+   int hourN[24];
+   ArrayInitialize(hours, 0.0);
+   ArrayInitialize(hourN, 0);
    double profit = 0.0, week = 0.0, month = 0.0, best = 0.0, worst = 0.0, buy = 0.0, sell = 0.0;
    int closed = 0, wins = 0, losses = 0, monthClosed = 0, monthWins = 0;
    datetime newest = 0;
@@ -215,7 +222,12 @@ string BuildTodayJson(datetime from)
       if(t < from)
          d30 = 28 - (int)(((long)from - (long)t - 1) / 86400);
       if(d30 >= 0)
+        {
          days30[d30] += net;
+         int hr = (int)((((long)t - g_serverOffset + InpDayGmtOffset * 3600) / 3600) % 24);
+         hours[hr] += net;
+         hourN[hr]++;
+        }
       int w = 7;
       if(t < weekFrom)
          w = 6 - (int)(((long)weekFrom - (long)t - 1) / (7 * 86400));
@@ -244,7 +256,14 @@ string BuildTodayJson(datetime from)
       list30 += (k > 0 ? "," : "") + JNum(days30[k], 2);
    for(int k = 0; k < 8; k++)
       listW += (k > 0 ? "," : "") + JNum(weeks[k], 2);
+   string listH = "", listN = "";
+   for(int k = 0; k < 24; k++)
+     {
+      listH += (k > 0 ? "," : "") + JNum(hours[k], 2);
+      listN += (k > 0 ? "," : "") + IntegerToString(hourN[k]);
+     }
    string stats = "{\"days30\":[" + list30 + "],\"weeks\":[" + listW + "]"
+      + ",\"hours\":[" + listH + "],\"hour_n\":[" + listN + "]"
       + ",\"buy\":" + JNum(buy, 2) + ",\"sell\":" + JNum(sell, 2) + ",\"month\":" + JNum(month, 2)
       + ",\"closed\":" + IntegerToString(monthClosed) + ",\"wins\":" + IntegerToString(monthWins) + "}";
    return("{\"profit\":" + JNum(profit, 2)
@@ -297,7 +316,11 @@ string ChartJson()
    json += ",\"tick_value\":" + JNum(MarketInfo(sym, MODE_TICKVALUE), 6) + ",\"tick_size\":" + JNum(tickSize, 8)
       + ",\"server_time\":" + IntegerToString((long)TimeCurrent())
       + ",\"day\":[" + JNum(iHigh(sym, PERIOD_D1, 1), digits) + "," + JNum(iLow(sym, PERIOD_D1, 1), digits)
-      + "," + JNum(iClose(sym, PERIOD_D1, 1), digits) + "]";
+      + "," + JNum(iClose(sym, PERIOD_D1, 1), digits) + "]"
+      + ",\"range\":[" + JNum(iHigh(sym, PERIOD_D1, 0), digits) + "," + JNum(iLow(sym, PERIOD_D1, 0), digits) + "]"
+      + ",\"atr\":" + JNum(iATR(sym, PERIOD_D1, 14, 1), digits)
+      + ",\"stop_out\":" + IntegerToString(AccountStopoutLevel())
+      + ",\"so_mode\":" + IntegerToString(AccountStopoutMode());
    bool newBars = (sym != g_chartSym || bar0 != g_chartBar || GetTickCount() - g_chartAt >= 30000);
    if(newBars || OrdersHistoryTotal() != g_closedCount)
      {
@@ -336,7 +359,99 @@ string ChartJson()
          g_chartAt  = GetTickCount();
         }
      }
+   json += ObjectsJson(sym, tf, (datetime)iTime(sym, tf, (int)MathMin(MathMin(InpChartBars, 200), iBars(sym, tf)) - 1));
    return(json + "}");
+  }
+
+//+------------------------------------------------------------------+
+//| Lines, texts and arrows on the chart of `sym` (e.g. drawn by the  |
+//| trading EA), so the Pi can draw them too. READ-ONLY: only Object- |
+//| Get* calls, nothing on any chart is created, changed or removed.  |
+//+------------------------------------------------------------------+
+string Col(long c) { return(IntegerToString(c == CLR_NONE ? -1 : c)); }
+
+string ObjectsJson(string sym, int tf, datetime since)
+  {
+   // the chart of this symbol with the most objects (normally the one the trading EA runs on)
+   long best = -1;
+   int most = -1;
+   for(long id = ChartFirst(); id >= 0; id = ChartNext(id))
+     {
+      if(ChartSymbol(id) != sym)
+         continue;
+      int n = ObjectsTotal(id, 0, -1);
+      if(n > most || (n == most && ChartPeriod(id) == tf))
+        {
+         most = n;
+         best = id;
+        }
+     }
+   g_objInfo = "\"obj_charts\":" + IntegerToString(best >= 0) + ",\"obj_total\":" + IntegerToString(most);
+   if(best < 0)
+      return("");
+   string items = "", labels = "";
+   int count = 0;
+   for(int i = 0; i < most && StringLen(items) + StringLen(labels) < 28000; i++)
+     {
+      string nm = ObjectName(best, i, 0, -1);
+      if(nm == "")
+         continue;
+      long frames = ObjectGetInteger(best, nm, OBJPROP_TIMEFRAMES);   // 0 when MT4 does not say
+      if(frames != 0 && (frames & OBJ_PERIOD_M1) == 0 && frames != OBJ_ALL_PERIODS)
+         continue;
+      int type = (int)ObjectGetInteger(best, nm, OBJPROP_TYPE);
+      long colour = ObjectGetInteger(best, nm, OBJPROP_COLOR);
+      string text = JStr(ObjectGetString(best, nm, OBJPROP_TEXT));
+      datetime t1 = (datetime)ObjectGetInteger(best, nm, OBJPROP_TIME, 0);
+      datetime t2 = (datetime)ObjectGetInteger(best, nm, OBJPROP_TIME, 1);
+      double p1 = ObjectGetDouble(best, nm, OBJPROP_PRICE, 0), p2 = ObjectGetDouble(best, nm, OBJPROP_PRICE, 1);
+      int digits = (int)MarketInfo(sym, MODE_DIGITS);
+      string it = "";
+      if(type == OBJ_HLINE)
+         it = "[\"h\"," + JNum(p1, digits) + "," + Col(colour) + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_STYLE)) + "," + text + "]";
+      else if(type == OBJ_VLINE && t1 >= since)
+         it = "[\"v\"," + IntegerToString((long)t1) + "," + Col(colour) + "]";
+      else if(type == OBJ_TREND && MathMax(t1, t2) >= since)
+         it = "[\"t\"," + IntegerToString((long)t1) + "," + JNum(p1, digits) + "," + IntegerToString((long)t2) + "," + JNum(p2, digits)
+            + "," + Col(colour) + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_STYLE))
+            + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_RAY_RIGHT)) + "]";
+      else if(type == OBJ_RECTANGLE && MathMax(t1, t2) >= since)
+         it = "[\"r\"," + IntegerToString((long)t1) + "," + JNum(p1, digits) + "," + IntegerToString((long)t2) + "," + JNum(p2, digits)
+            + "," + Col(colour) + "]";
+      else if(type == OBJ_TEXT && t1 >= since)
+         it = "[\"x\"," + IntegerToString((long)t1) + "," + JNum(p1, digits) + "," + text + "," + Col(colour)
+            + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_ANCHOR)) + "]";
+      else if((type == OBJ_ARROW || type == OBJ_ARROW_UP || type == OBJ_ARROW_DOWN || type == OBJ_ARROW_BUY
+               || type == OBJ_ARROW_SELL) && t1 >= since)
+        {
+         int code = (int)ObjectGetInteger(best, nm, OBJPROP_ARROWCODE);
+         if(type == OBJ_ARROW_UP || type == OBJ_ARROW_BUY)    code = 233;
+         if(type == OBJ_ARROW_DOWN || type == OBJ_ARROW_SELL) code = 234;
+         it = "[\"a\"," + IntegerToString((long)t1) + "," + JNum(p1, digits) + "," + IntegerToString(code) + "," + Col(colour) + "]";
+        }
+      else if(type == OBJ_LABEL || type == OBJ_BUTTON || type == OBJ_EDIT)
+        {
+         string tx = ObjectGetString(best, nm, OBJPROP_TEXT);
+         StringTrimLeft(tx);
+         StringTrimRight(tx);
+         if(tx != "")
+            labels += (labels == "" ? "" : ",") + "[" + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_XDISTANCE))
+               + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_YDISTANCE))
+               + "," + IntegerToString(ObjectGetInteger(best, nm, OBJPROP_CORNER)) + "," + JStr(tx) + "," + Col(colour) + "]";
+         continue;
+        }
+      if(it == "")
+         continue;
+      items += (count > 0 ? "," : "") + it;
+      count++;
+     }
+   g_objInfo += ",\"obj_sent\":" + IntegerToString(count) + ",\"obj_bytes\":" + IntegerToString(StringLen(items) + StringLen(labels));
+   string all = ",\"objects\":[" + items + "],\"labels\":[" + labels + "]";
+   if(all == g_objJson && GetTickCount() - g_objAt < 60000)
+      return("");                                  // unchanged: the Pi keeps the last ones
+   g_objJson = all;
+   g_objAt   = GetTickCount();
+   return(all);
   }
 
 //+------------------------------------------------------------------+
@@ -412,10 +527,11 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.41\""
+      + "\"version\":\"1.45\""
       + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
       + ",\"stats_magic\":" + IntegerToString(InpStatsMagic)
+      + (g_objInfo != "" ? "," + g_objInfo : "")
       + "}";
 
    return("{"
