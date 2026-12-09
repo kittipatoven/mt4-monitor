@@ -346,6 +346,318 @@ def render_stats(data, age, tick, ins):
     return im
 
 
+BUY_COLOUR, SELL_COLOUR = BLUE, (255, 140, 66)   # identity of the side, not good / bad
+
+
+def short_money(v):
+    a = abs(v)
+    t = f"{a:,.0f}" if a < 10000 else f"{a / 1000:,.1f}k" if a < 1e6 else f"{a / 1e6:,.1f}M"
+    return ("+" if v > 0 else "-" if v < 0 else "") + t
+
+
+def cumulative_chart(d, box, days):
+    """Running total of daily closed profit, oldest first; zero line when it crosses zero."""
+    x0, y0, x1, y1 = box
+    run, total = [], 0.0
+    for v in days:
+        total += v
+        run.append(total)
+    pts = [0.0] + run
+    lo, hi = min(pts), max(pts)
+    span = (hi - lo) or 1.0
+    xy = [(x0 + (x1 - x0) * i / (len(pts) - 1), y1 - (y1 - y0) * (v - lo) / span) for i, v in enumerate(pts)]
+    zero = y1 - (y1 - y0) * (0 - lo) / span
+    colour = GREEN if total >= 0 else RED
+    d.polygon(xy + [(xy[-1][0], zero), (xy[0][0], zero)], fill=tuple(c // 6 for c in colour))
+    if lo < 0 < hi:
+        d.line((x0, zero, x1, zero), fill=LINE, width=1)
+    d.line(xy, fill=colour, width=2)
+    d.ellipse((xy[-1][0] - 4, xy[-1][1] - 4, xy[-1][0] + 4, xy[-1][1] + 4), fill=colour)
+
+
+def week_bars(d, box, weeks, labels):
+    """Weekly closed profit around a zero line, value on every bar (8 bars fit)."""
+    x0, y0, x1, y1 = box
+    f, small = font("bold", 10), font("regular", 9)
+    top, bottom = y0 + 13, y1 - 27                     # room for labels under negative bars
+    hi, lo = max(0.0, *weeks), min(0.0, *weeks)
+    span = (hi - lo) or 1.0
+    zero = top + (bottom - top) * hi / span if hi > lo else bottom
+    slot = (x1 - x0) / len(weeks)
+    for i, v in enumerate(weeks):
+        cx = round(x0 + slot * (i + 0.5))
+        yv = zero - (bottom - top) * v / span
+        bar = (cx - 9, round(min(yv, zero)), cx + 9, round(max(yv, zero)))
+        if bar[3] - bar[1] >= 10:
+            up = v > 0
+            d.rounded_rectangle(bar, radius=4, fill=GREEN if up else RED, corners=(up, up, not up, not up))
+        elif bar[3] > bar[1]:
+            d.rectangle(bar, fill=GREEN if v > 0 else RED)
+        last = i == len(weeks) - 1
+        d.text((cx, yv - 2 if v >= 0 else yv + 2), short_money(v) if abs(v) >= 0.5 else "0", font=f, fill=TEXT,
+               anchor="mb" if v >= 0 else "mt")
+        d.text((cx, y1), labels[i], font=f if last else small, fill=TEXT if last else MUTED, anchor="mb")
+    d.line((x0, zero, x1, zero), fill=MUTED, width=1)
+
+
+def render_month(data, age, tick, ins, magic_note=""):
+    """Tap page: 30-day running profit, last 8 weeks, BUY / SELL split and this month's numbers."""
+    im, d = new_page()
+    status_bar(d, data, age, tick)
+    st = (data.get("today") or {}).get("month_stats")
+    thai = has_thai()
+    T = (lambda th, en: th if thai else en)
+    if not st:
+        msg = "ต้องใช้ MonitorEA 1.40" if thai else "Needs MonitorEA 1.40"
+        d.text((W // 2, 170), msg, font=text_font(msg, 20), fill=MUTED, anchor="mm")
+        headline_bar(d, 290, ins)
+        return im
+
+    # 30-day running total
+    card(d, (14, 40, 300, 150), radius=8)
+    t = T("กำไรสะสม 30 วัน", "PROFIT · 30 DAYS")
+    d.text((24, 45), t, font=text_font(t, 12), fill=MUTED)
+    total = sum(st["days30"])
+    v = signed(total)
+    d.text((290, 44), v, font=font("bold", 16), fill=pl_colour(total), anchor="ra")
+    cumulative_chart(d, (24, 68, 290, 128), st["days30"])
+    a, b = T("30 วันก่อน", "30 days ago"), T("วันนี้", "today")
+    d.text((24, 145), a, font=text_font(a, 10), fill=MUTED, anchor="lb")
+    d.text((290, 145), b, font=text_font(b, 10), fill=MUTED, anchor="rb")
+
+    # BUY / SELL this month
+    card(d, (306, 40, W - 14, 150), radius=8)
+    t = T("เดือนนี้ แยกฝั่ง", "THIS MONTH BY SIDE")
+    d.text((316, 45), t, font=text_font(t, 12), fill=MUTED)
+    sides = (("BUY", st["buy"], BUY_COLOUR), ("SELL", st["sell"], SELL_COLOUR))
+    gross = sum(abs(s[1]) for s in sides) or 1.0
+    for i, (name, val, c) in enumerate(sides):
+        y = 70 + i * 38
+        d.rectangle((316, y + 3, 324, y + 11), fill=c)
+        d.text((330, y + 7), name, font=font("bold", 12), fill=TEXT, anchor="lm")
+        vt = signed(val)
+        d.text((W - 24, y + 7), vt, font=fit_font(d, vt, "bold", 13, 80, 9), fill=TEXT, anchor="rm")
+        d.rounded_rectangle((316, y + 18, W - 24, y + 26), radius=4, fill=LINE)
+        frac = abs(val) / gross
+        if frac > 0:
+            d.rounded_rectangle((316, y + 18, 316 + max(8, (W - 24 - 316) * frac), y + 26), radius=4, fill=c)
+
+    # last 8 weeks
+    card(d, (14, 156, 300, 284), radius=8)
+    t = T("กำไรรายสัปดาห์", "PROFIT BY WEEK")
+    d.text((24, 161), t, font=text_font(t, 12), fill=MUTED)
+    avg = sum(st["weeks"]) / len(st["weeks"])
+    at = T("เฉลี่ย ", "avg ") + signed(avg)
+    d.text((290, 161), at, font=text_font(at, 12), fill=pl_colour(avg), anchor="ra")
+    week_bars(d, (22, 176, 292, 280), st["weeks"], st["week_labels"])
+
+    # this month's numbers
+    card(d, (306, 156, W - 14, 284), radius=8)
+    t = T("สถิติเดือนนี้", "THIS MONTH")
+    d.text((316, 161), t, font=text_font(t, 12), fill=MUTED)
+    if magic_note:                                     # which orders are counted
+        d.text((W - 24, 162), magic_note, font=text_font(magic_note, 9), fill=MUTED, anchor="ra")
+    n = st["closed"]
+    rows = ((T("ปิดแล้ว", "Closed"), f"{n:,}", TEXT),
+            (T("เฉลี่ย/ไม้", "Avg/order"), signed(st["month"] / n) if n else "-", pl_colour(st["month"] / n) if n else TEXT),
+            (T("ชนะ", "Won"), f"{st['wins'] / n * 100:.0f}%" if n else "-", TEXT),
+            (T("รวม", "Total"), signed(st["month"]), pl_colour(st["month"])),
+            (T("ติดลบสูงสุด", "Max loss"), (f"-{ins.get('max_dd_month', 0):.2f}%" if ins.get("max_dd_month", 0) >= 0.005 else "0.00%"), TEXT))
+    for i, (label, value, c) in enumerate(rows):
+        y = 186 + i * 19
+        d.text((316, y), label, font=text_font(label, 12), fill=MUTED, anchor="lm")
+        d.text((W - 24, y), value, font=fit_font(d, value, "bold", 13, 84, 9), fill=c, anchor="rm")
+    headline_bar(d, 290, ins)
+    return im
+
+
+def dashed_hline(d, x0, x1, y, colour, dash=6, gap=4):
+    x = x0
+    while x < x1:
+        d.line((x, y, min(x + dash, x1), y), fill=colour, width=1)
+        x += dash + gap
+
+
+def price_tag(d, y, text, colour, x1, ink=BG):
+    """Label on the right edge of the chart, like the price scale in MT4."""
+    f = font("bold", 11)
+    w = text_w(d, text, f) + 10
+    d.rounded_rectangle((x1 - w, y - 8, x1, y + 8), radius=3, fill=colour)
+    d.text((x1 - w / 2, y), text, font=f, fill=ink, anchor="mm")
+
+
+def ema(values, n=19):
+    k, out, e = 2 / (n + 1), [], None
+    for v in values:
+        e = v if e is None else e + k * (v - e)
+        out.append(e)
+    return out
+
+
+def chart_levels(ch, orders, fmt):
+    """Right-edge tags (price, text, colour) and the order summary for the full chart."""
+    tags, info = [], None
+    k = ch.get("tick_value", 0) / ch["tick_size"] if ch.get("tick_size") else 0.0
+    for side, name, c in ((1, "S", SELL_COLOUR), (0, "B", BUY_COLOUR)):
+        own = [o for o in orders if o["type"] == side and o.get("open_price")]
+        lots = sum(o["lots"] for o in own)
+        if not own or not lots:
+            continue
+        avg = sum(o["open_price"] * o["lots"] for o in own) / lots
+        tags.append((avg, f"AVG {name} {fmt(avg)}", c))
+        pl = sum(o["profit"] for o in own)
+        now = ch["ask"] if side == 1 else ch["bid"]
+        if k:                                          # break-even with swap and commission
+            be = now + pl / (lots * k) if side == 1 else now - pl / (lots * k)
+            tags.append((be, f"BE {fmt(be)}", AMBER))
+        tps = {o["tp"] for o in own if o.get("tp")}
+        tp = tps.pop() if len(tps) == 1 else None
+        if tp:
+            tags.append((tp, f"TP {fmt(tp)}", GREEN))
+        if info is None:
+            text = f"{'SELL' if side else 'BUY'} {len(own)}  {signed(pl)}"
+            if tp and k:
+                text += f"  ·  to TP {signed((now - tp) * lots * k if side else (tp - now) * lots * k)}"
+            info = (text, pl)
+    day = ch.get("day")
+    if day and day[0] > 0:
+        h, l, c = day
+        pp = (h + l + c) / 3
+        tags += [(h, f"H-1 {fmt(h)}", MUTED), (l, f"L-1 {fmt(l)}", MUTED)]
+        return tags, info, {"PP": pp, "R1": 2 * pp - l, "S1": 2 * pp - h}
+    return tags, info, {}
+
+
+def render_price(data, age, tick, ins):
+    """Full-screen chart of the traded symbol, close to the MT4 chart: candles, EMA19, every open
+    order, average / break-even / take profit, yesterday's high-low, pivots and closed-trade marks."""
+    im, d = new_page()
+    status_bar(d, data, age, tick)
+    ch = data.get("chart")
+    thai = has_thai()
+    if not ch or len(ch.get("bars", [])) < 2:
+        msg = "ต้องใช้ MonitorEA 1.40" if thai else "Needs MonitorEA 1.40"
+        d.text((W // 2, 170), msg, font=text_font(msg, 20), fill=MUTED, anchor="mm")
+        return im
+    sym, digits, bid, ask = ch["symbol"], int(ch.get("digits", 2)), ch["bid"], ch["ask"]
+    fmt = lambda v: f"{v:,.{digits}f}"
+    allbars = ch["bars"]
+    line = ema([b[4] for b in allbars])
+    show = min(len(allbars), 120 if len(allbars) > 120 else len(allbars) - min(19, len(allbars) // 3))
+    bars, line = allbars[-show:], line[-show:]
+    orders = [o for o in data.get("orders", []) if o["symbol"] == sym and o["type"] in (0, 1)]
+    tags, info, pivots = chart_levels(ch, orders, fmt)
+
+    # header
+    d.text((10, 45), sym, font=font("bold", 14), fill=TEXT, anchor="lm")
+    x = 10 + text_w(d, sym, font("bold", 14)) + 6
+    d.text((x, 46), ch.get("tf", ""), font=font("bold", 10), fill=MUTED, anchor="lm")
+    gap = ask - bid
+    spread = f"{gap:.2f}" if digits <= 3 else f"{gap / (10 ** -digits * 10):.1f}p"
+    step = bars[-1][0] - bars[-2][0] if len(bars) > 1 else 60
+    left = ""
+    if ch.get("server_time") and step > 0:
+        rest = int(bars[-1][0] + step - ch["server_time"])
+        if 0 <= rest <= step:
+            left = ("แท่งปิดใน " if thai else "bar ") + f"{rest // 60}:{rest % 60:02d}"
+    head = f"spread {spread}" + (f"   ·   {left}" if left else "")
+    d.text((W - 10, 45), head, font=text_font(head, 11), fill=MUTED, anchor="rm")
+
+    # plot area and price scale
+    x0, y0, x1, y1 = 6, 56, W - 96, H - 14
+    levels = [b[2] for b in bars] + [b[3] for b in bars] + [bid, ask] + [o["open_price"] for o in orders if o.get("open_price")]
+    lo, hi = min(levels), max(levels)
+    near = [v for v, *_ in tags] + list(pivots.values())
+    span0 = hi - lo or 10 ** -digits * 50
+    for v in near:                                   # include levels that are close, not far ones
+        if lo - span0 * .6 <= v <= hi + span0 * .6:
+            lo, hi = min(lo, v), max(hi, v)
+    pad = (hi - lo) * 0.05 or 10 ** -digits * 10
+    lo, hi = lo - pad, hi + pad
+    Y = lambda v: y1 - (y1 - y0) * (v - lo) / (hi - lo)
+    d.rectangle((x0, y0, x1, y1), outline=LINE)
+    for k in range(1, 6):
+        v = lo + (hi - lo) * k / 6
+        d.line((x0, Y(v), x1, Y(v)), fill=(24, 31, 40))
+    for name, v in pivots.items():                   # pivots: thin dashed, labelled on the left
+        if lo < v < hi:
+            dashed_hline(d, x0, x1, Y(v), (70, 82, 120), 4, 5)
+            d.text((x0 + 3, Y(v) - 1), f"{name} {fmt(v)}", font=font("regular", 9), fill=(110, 125, 170), anchor="lb")
+
+    slot = (x1 - x0) / len(bars)
+    body = max(1, int(slot * 0.7))
+    X = lambda i: x0 + slot * (i + 0.5)
+    for i, (_, o, h, l, c) in enumerate(bars):
+        cx, colour = int(X(i)), GREEN if c >= o else RED
+        d.line((cx, Y(h), cx, Y(l)), fill=colour)
+        top, bot = sorted((Y(o), Y(c)))
+        d.rectangle((cx - body // 2, top, cx - body // 2 + body - 1, max(bot, top + 1)), fill=colour)
+    d.line([(X(i), Y(v)) for i, v in enumerate(line)], fill=(190, 120, 255), width=1)
+    d.text((x0 + 3, y1 - 3), "EMA19", font=font("regular", 9), fill=(190, 120, 255), anchor="lb")
+
+    # open orders: one line each, numbered from the oldest
+    for n, o in enumerate(sorted(orders, key=lambda o: (o.get("open_time") or 0, o["ticket"])), 1):
+        c = SELL_COLOUR if o["type"] == 1 else BUY_COLOUR
+        y = Y(o["open_price"])
+        dashed_hline(d, x0, x1, y, tuple(int(a * .6) for a in c), 3, 3)
+        lab = f"#{n} {'SELL' if o['type'] else 'BUY'} {o['lots']:.2f}  {signed(o['profit'])}"
+        f = font("bold", 9)
+        w = text_w(d, lab, f) + 6
+        d.rounded_rectangle((x1 - w - 2, y - 6, x1 - 2, y + 6), radius=2, fill=tuple(a // 4 for a in c))
+        d.text((x1 - 5, y), lab, font=f, fill=TEXT, anchor="rm")
+
+    # closed orders: a dot where they closed, profit of each minute's group
+    t0, t1 = bars[0][0], bars[-1][0] + step
+    groups = {}
+    for t, price, typ, lots, net in ch.get("closed", []):
+        if t0 <= t <= t1:
+            g = groups.setdefault(t // 60, [t, price, 0.0, 0])
+            g[2] += net
+            g[3] += 1
+    for t, price, net, count in groups.values():
+        i = (t - t0) / step
+        cx, cy = x0 + slot * (i + 0.5), Y(price)
+        colour = GREEN if net >= 0 else RED
+        d.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=colour, outline=BG)
+        txt = f"{signed(net)}" + (f" ({count})" if count > 1 else "")
+        d.text((cx + 5, cy + 1), txt, font=font("bold", 9), fill=colour, anchor="lm")
+
+    # right edge: tags pushed apart so none overlap, live price always on top
+    for v, label, c in tags:
+        if lo < v < hi:
+            dashed_hline(d, x0, x1, Y(v), c, 6, 4)
+    items = sorted([(Y(v), label, c) for v, label, c in tags if lo < v < hi] + [(Y(bid), fmt(bid), TEXT)])
+    placed = []
+    for y, label, c in items:
+        y = max(y0 + 7, min(y1 - 7, y))
+        if placed and y - placed[-1][0] < 14:
+            y = placed[-1][0] + 14
+        placed.append([y, label, c])
+    over = placed[-1][0] - (y1 - 7) if placed else 0
+    if over > 0:                                     # ran off the bottom: shift the stack up
+        for p in placed:
+            p[0] -= over
+    for y, label, c in placed:
+        f = font("bold", 9)
+        live = label == fmt(bid)
+        d.rounded_rectangle((x1 + 2, y - 7, W - 2, y + 7), radius=3, fill=TEXT if live else tuple(a // 3 for a in c),
+                            outline=None if live else c)
+        d.text((x1 + 6, y), label, font=f, fill=BG if live else TEXT, anchor="lm")
+    d.line((x1 - 6, Y(bid), x1, Y(bid)), fill=TEXT, width=2)
+
+    if info:                                         # order summary, like the EA's box near the price
+        text, pl = info
+        f = font("bold", 11)
+        w = text_w(d, text, f) + 14
+        d.rounded_rectangle((x0 + 4, y0 + 4, x0 + 4 + w, y0 + 22), radius=4, fill=(60, 18, 22) if pl < 0 else (14, 52, 32),
+                            outline=pl_colour(pl) if pl else LINE)
+        d.text((x0 + 11, y0 + 13), text, font=f, fill=TEXT, anchor="lm")
+    for i in (0, len(bars) // 3, 2 * len(bars) // 3, len(bars) - 1):
+        t = time.strftime("%H:%M", time.gmtime(bars[i][0] + ch.get("tz", 0)))
+        d.text((X(i), H - 2), t, font=font("regular", 9), fill=MUTED, anchor="mb")
+    return im
+
+
 def render_all(data, age, tick, trend=0, chart=None, sysinfo=None, ins=None):
     """Everything on one 480x320 page: account, margin, orders, chart, CapyTrend, Pi status."""
     im, d = new_page()

@@ -56,6 +56,7 @@ def set_snapshot(data, now=None):
             log.info("MT4 account changed: %s -> %s", _state["login"], login)
         if login is not None:
             _state["login"] = login
+        merge_chart(data, _state["data"])
         _state["data"] = data
         _state["received_at"] = now
         _state["updates"] += 1
@@ -66,6 +67,38 @@ def set_snapshot(data, now=None):
     except Exception:                        # the summary must never break data intake
         log.exception("insights update failed")
     _redraw.set()
+
+
+TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
+LIVE_WINDOW = 180          # the newest candles come from the live price, older ones from MT4
+
+
+def merge_chart(data, old):
+    """Keep the chart current every second.
+
+    MT4 hands an EA the candles of another chart's symbol late and with gaps, so the Pi
+    builds the newest candles itself from the live price (sent every second) and takes
+    older candles from MonitorEA, which sends them only now and then."""
+    ch = data.get("chart")
+    if not ch:
+        return
+    prev = (old or {}).get("chart") or {}
+    step = TF_SECONDS.get(ch["tf"], 60)
+    now = ch.get("server_time") or 0
+    bars = {}
+    if prev.get("bars") and (prev["symbol"], prev["tf"]) == (ch["symbol"], ch["tf"]):
+        bars = {b[0]: list(b) for b in prev["bars"]}
+    for b in ch.get("bars") or []:
+        if b[0] not in bars or not now or b[0] < now - LIVE_WINDOW:
+            bars[b[0]] = list(b)
+    if now:
+        start, bid = now - now % step, ch["bid"]
+        cur = bars.get(start)
+        if cur is None:
+            last = bars[max(bars)][4] if bars else bid   # open where the previous candle closed
+            cur = bars[start] = [start, last, max(last, bid), min(last, bid), bid]
+        cur[2], cur[3], cur[4] = max(cur[2], bid), min(cur[3], bid), bid
+    ch["bars"] = [bars[t] for t in sorted(bars)][-200:]
 
 
 def account_notice(now):
@@ -98,6 +131,14 @@ def _num(value):
     if not math.isfinite(value):             # JSON NaN / Infinity
         raise ValueError
     return float(value)
+
+
+def week_labels():
+    """Names of the last 8 weeks (Monday dates), matching MonitorEA's week buckets."""
+    now = time.time()
+    monday = now - time.localtime(now).tm_wday * 86400
+    names = [time.strftime("%d/%m", time.localtime(monday - 7 * 86400 * (7 - i))).lstrip("0") for i in range(7)]
+    return names + ["THIS"]
 
 
 def validate(payload):
@@ -153,9 +194,58 @@ def validate(payload):
                     clean[key] = _num(today.get(key))
                 for key in ("wins", "losses"):
                     clean[key] = int(_num(today.get(key)))
+            st = today.get("month_stats")      # MonitorEA 1.40+: 30 days, 8 weeks, month by side
+            if st is not None:
+                if not isinstance(st, dict) or len(st.get("days30") or []) != 30 or len(st.get("weeks") or []) != 8:
+                    raise ValueError
+                clean["month_stats"] = {"days30": [_num(v) for v in st["days30"]],
+                                        "weeks": [_num(v) for v in st["weeks"]],
+                                        "week_labels": week_labels(),
+                                        **{k: _num(st.get(k)) for k in ("buy", "sell", "month")},
+                                        **{k: int(_num(st.get(k))) for k in ("closed", "wins")}}
             payload["today"] = clean
         except (TypeError, ValueError):
             return None, "today fields invalid"
+
+    chart = payload.get("chart")             # MonitorEA 1.40+: candles of the traded symbol
+    if chart is not None:
+        try:
+            if not isinstance(chart, dict) or not isinstance(chart.get("symbol"), str):
+                raise ValueError
+            bars = chart.get("bars") or []
+            if not isinstance(bars, list) or len(bars) > 300:
+                raise ValueError
+            clean_bars = []
+            for b in bars:
+                if not isinstance(b, list) or len(b) != 5:
+                    raise ValueError
+                t, o, h, l, c = (_num(v) for v in b)
+                clean_bars.append([int(t), o, max(o, h, l, c), min(o, h, l, c), c])
+            digits = int(_num(chart.get("digits", 2)))
+            payload["chart"] = {
+                "symbol": chart["symbol"][:16], "tf": str(chart.get("tf", ""))[:4],
+                "digits": max(0, min(8, digits)), "bid": _num(chart["bid"]), "ask": _num(chart["ask"]),
+                # candle times are broker server time: shift them to the Pi's local time
+                "tz": time.localtime().tm_gmtoff - int(_num(chart.get("gmt_offset", 0))),
+                "bars": clean_bars}
+            c = payload["chart"]
+            if "tick_value" in chart:            # extras for the full chart (each one optional)
+                c["tick_value"], c["tick_size"] = _num(chart["tick_value"]), _num(chart["tick_size"])
+            if "server_time" in chart:
+                c["server_time"] = int(_num(chart["server_time"]))
+            day = chart.get("day")
+            if isinstance(day, list) and len(day) == 3:
+                c["day"] = [_num(v) for v in day]
+            closed = chart.get("closed") or []
+            if not isinstance(closed, list) or len(closed) > 100:
+                raise ValueError
+            c["closed"] = []
+            for x in closed:
+                if not isinstance(x, list) or len(x) != 5:
+                    raise ValueError
+                c["closed"].append([int(_num(x[0])), _num(x[1]), int(_num(x[2])), _num(x[3]), _num(x[4])])
+        except (TypeError, ValueError, KeyError):
+            return None, "chart fields invalid"
 
     for key in ("terminal", "capybara", "monitor"):
         if not isinstance(payload.get(key, {}), dict):
@@ -484,7 +574,11 @@ def build_tft_frames(data, received_at, now, tick, hist, ws, notice):
         thai = config.LANG == "th" and tft.has_thai()
         ins = _tracker.view(data, hist, now, thai)
         main_page = (lambda: tft.render_all(data, age, tick, trend, chart, sysinfo(), ins), config.BIG_SECONDS)
+        magic = data.get("monitor", {}).get("stats_magic")
+        note = f"magic {magic}" if isinstance(magic, int) and magic >= 0 else ("ทุกออเดอร์" if thai else "all orders")
         extra = [(lambda: tft.render_stats(data, age, tick, ins), None),
+                 (lambda: tft.render_price(data, age, tick, ins), None),
+                 (lambda: tft.render_month(data, age, tick, ins, note), None),
                  (lambda: tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
         if has_orders:
             extra.append((lambda: tft.render_orders(data, age, tick, 0, 1), None))

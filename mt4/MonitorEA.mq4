@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.30"
+#property version   "1.40"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -22,6 +22,10 @@ input int    InpCapybaraMagic = -1;                                 // Capybara 
 input int    InpMaxOrders    = 50;                                  // Max orders per snapshot
 input int    InpDayGmtOffset = 7;                                   // "Today" starts at 00:00 in GMT+N (7 = Thailand)
 input int    InpServerGmtOffset = 0;                                // Broker server GMT+N, used until a tick arrives (Exness = 0)
+input int    InpStatsMagic   = -1;                                  // Count only this magic number in the statistics (-1 = all orders)
+input string InpChartSymbol  = "";                                  // Price chart when no order is open ("" = last traded symbol)
+input int    InpChartTf      = PERIOD_M1;                           // Price chart timeframe in minutes
+input int    InpChartBars    = 120;                                 // Price chart candles shown (<= 200; 19 more are sent for the EMA)
 
 #define KEY_FILE "MonitorEA_key.txt"
 
@@ -38,6 +42,12 @@ int      g_todayCount   = -1;
 int      g_todayLogin   = 0;
 datetime g_todayFrom    = 0;
 uint     g_todayAt      = 0;
+string   g_lastSym      = "";     // symbol of the most recently closed order
+string   g_chartSym     = "";     // candles are re-sent only when they change, or every 10 s
+datetime g_chartBar     = 0;
+uint     g_chartAt      = 0;
+int      g_closedCount  = -1;     // closed-order markers, rebuilt when the history changes
+string   g_closedJson   = "[]";
 
 //+------------------------------------------------------------------+
 string LoadKeyFile()
@@ -166,10 +176,13 @@ string BuildTodayJson(datetime from)
    datetime local = (datetime)((long)from - g_serverOffset + InpDayGmtOffset * 3600);
    datetime weekFrom  = from - ((TimeDayOfWeek(local) + 6) % 7) * 86400;
    datetime monthFrom = from - (TimeDay(local) - 1) * 86400;
-   double days[7];
+   double days[7], days30[30], weeks[8];
    ArrayInitialize(days, 0.0);            // days[6] = today, days[0] = six days ago
-   double profit = 0.0, week = 0.0, month = 0.0, best = 0.0, worst = 0.0;
-   int closed = 0, wins = 0, losses = 0;
+   ArrayInitialize(days30, 0.0);          // days30[29] = today
+   ArrayInitialize(weeks, 0.0);           // weeks[7] = this week (from Monday)
+   double profit = 0.0, week = 0.0, month = 0.0, best = 0.0, worst = 0.0, buy = 0.0, sell = 0.0;
+   int closed = 0, wins = 0, losses = 0, monthClosed = 0, monthWins = 0;
+   datetime newest = 0;
    bool ok = true;
    for(int i = OrdersHistoryTotal() - 1; i >= 0; i--)
      {
@@ -181,9 +194,33 @@ string BuildTodayJson(datetime from)
       if(OrderType() > OP_SELL)
          continue;
       datetime t = OrderCloseTime();
+      if(t > newest)
+        {
+         newest = t;
+         g_lastSym = OrderSymbol();
+        }
+      if(InpStatsMagic >= 0 && OrderMagicNumber() != InpStatsMagic)
+         continue;
       double net = OrderProfit() + OrderSwap() + OrderCommission();
       if(t >= weekFrom)  week  += net;
-      if(t >= monthFrom) month += net;
+      if(t >= monthFrom)
+        {
+         month += net;
+         monthClosed++;
+         if(net > 0.0) monthWins++;
+         if(OrderType() == OP_BUY) buy += net;
+         else                      sell += net;
+        }
+      int d30 = 29;
+      if(t < from)
+         d30 = 28 - (int)(((long)from - (long)t - 1) / 86400);
+      if(d30 >= 0)
+         days30[d30] += net;
+      int w = 7;
+      if(t < weekFrom)
+         w = 6 - (int)(((long)weekFrom - (long)t - 1) / (7 * 86400));
+      if(w >= 0)
+         weeks[w] += net;
       int day = 6;
       if(t < from)
          day = 5 - (int)(((long)from - (long)t - 1) / 86400);
@@ -200,9 +237,16 @@ string BuildTodayJson(datetime from)
      }
    if(!ok)
       return("null");                     // unknown is better than a wrong total
-   string list = "";
+   string list = "", list30 = "", listW = "";
    for(int k = 0; k < 7; k++)
       list += (k > 0 ? "," : "") + JNum(days[k], 2);
+   for(int k = 0; k < 30; k++)
+      list30 += (k > 0 ? "," : "") + JNum(days30[k], 2);
+   for(int k = 0; k < 8; k++)
+      listW += (k > 0 ? "," : "") + JNum(weeks[k], 2);
+   string stats = "{\"days30\":[" + list30 + "],\"weeks\":[" + listW + "]"
+      + ",\"buy\":" + JNum(buy, 2) + ",\"sell\":" + JNum(sell, 2) + ",\"month\":" + JNum(month, 2)
+      + ",\"closed\":" + IntegerToString(monthClosed) + ",\"wins\":" + IntegerToString(monthWins) + "}";
    return("{\"profit\":" + JNum(profit, 2)
       + ",\"wins\":" + IntegerToString(wins)
       + ",\"losses\":" + IntegerToString(losses)
@@ -212,7 +256,85 @@ string BuildTodayJson(datetime from)
       + ",\"month\":" + JNum(month, 2)
       + ",\"days\":[" + list + "]"
       + ",\"closed\":" + IntegerToString(closed)
+      + ",\"month_stats\":" + stats
       + ",\"from\":" + IntegerToString((long)from) + "}");
+  }
+
+//+------------------------------------------------------------------+
+//| Candles of the traded symbol for the Pi's price chart. Read-only: |
+//| only price functions. Candles are re-sent on a new bar, a new     |
+//| symbol or every 10 s; otherwise only the live price goes out.     |
+//+------------------------------------------------------------------+
+string ChartJson()
+  {
+   string sym = "";
+   double most = 0.0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES) || OrderType() > OP_SELL)
+         continue;
+      if(OrderLots() > most)
+        {
+         most = OrderLots();
+         sym = OrderSymbol();
+        }
+     }
+   if(sym == "") sym = (InpChartSymbol != "") ? InpChartSymbol : g_lastSym;
+   if(sym == "") sym = Symbol();
+   double bid = MarketInfo(sym, MODE_BID), ask = MarketInfo(sym, MODE_ASK);
+   if(bid <= 0.0)
+      return("null");
+   int digits = (int)MarketInfo(sym, MODE_DIGITS);
+   int tf = (InpChartTf > 0) ? InpChartTf : PERIOD_M5;
+   datetime bar0 = iTime(sym, tf, 0);
+   string tfName = (tf < 60) ? "M" + IntegerToString(tf) : (tf < 1440) ? "H" + IntegerToString(tf / 60) : "D1";
+   string json = "{\"symbol\":" + JStr(sym) + ",\"tf\":" + JStr(tfName)
+      + ",\"digits\":" + IntegerToString(digits) + ",\"bid\":" + JNum(bid, digits) + ",\"ask\":" + JNum(ask, digits)
+      + ",\"gmt_offset\":" + IntegerToString(g_serverOffset);
+   double tickSize = MarketInfo(sym, MODE_TICKSIZE);
+   json += ",\"tick_value\":" + JNum(MarketInfo(sym, MODE_TICKVALUE), 6) + ",\"tick_size\":" + JNum(tickSize, 8)
+      + ",\"server_time\":" + IntegerToString((long)TimeCurrent())
+      + ",\"day\":[" + JNum(iHigh(sym, PERIOD_D1, 1), digits) + "," + JNum(iLow(sym, PERIOD_D1, 1), digits)
+      + "," + JNum(iClose(sym, PERIOD_D1, 1), digits) + "]";
+   bool newBars = (sym != g_chartSym || bar0 != g_chartBar || GetTickCount() - g_chartAt >= 30000);
+   if(newBars || OrdersHistoryTotal() != g_closedCount)
+     {
+      // closed orders of this symbol inside the chart window, newest first (markers on the chart)
+      int shown = (int)MathMin(InpChartBars, 200);
+      datetime since = iTime(sym, tf, shown - 1);
+      string list = "";
+      int m = 0;
+      for(int h = OrdersHistoryTotal() - 1; h >= 0 && m < 60; h--)
+        {
+         if(!OrderSelect(h, SELECT_BY_POS, MODE_HISTORY) || OrderType() > OP_SELL || OrderSymbol() != sym
+            || OrderCloseTime() < since)
+            continue;
+         list += (m > 0 ? "," : "") + "[" + IntegerToString((long)OrderCloseTime()) + "," + JNum(OrderClosePrice(), digits)
+            + "," + IntegerToString(OrderType()) + "," + JNum(OrderLots(), 2)
+            + "," + JNum(OrderProfit() + OrderSwap() + OrderCommission(), 2) + "]";
+         m++;
+        }
+      g_closedJson  = "[" + list + "]";
+      g_closedCount = OrdersHistoryTotal();
+     }
+   json += ",\"closed\":" + g_closedJson;
+   if(newBars)
+     {
+      int n = (int)MathMin(MathMin(InpChartBars, 200) + 19, iBars(sym, tf));
+      if(n >= 2 && bar0 > 0)
+        {
+         string bars = "";
+         for(int k = n - 1; k >= 0; k--)
+            bars += (k < n - 1 ? "," : "") + "[" + IntegerToString((long)iTime(sym, tf, k))
+               + "," + JNum(iOpen(sym, tf, k), digits) + "," + JNum(iHigh(sym, tf, k), digits)
+               + "," + JNum(iLow(sym, tf, k), digits) + "," + JNum(iClose(sym, tf, k), digits) + "]";
+         json += ",\"bars\":[" + bars + "]";
+         g_chartSym = sym;
+         g_chartBar = bar0;
+         g_chartAt  = GetTickCount();
+        }
+     }
+   return(json + "}");
   }
 
 //+------------------------------------------------------------------+
@@ -288,9 +410,10 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.30\""
+      + "\"version\":\"1.40\""
       + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
+      + ",\"stats_magic\":" + IntegerToString(InpStatsMagic)
       + "}";
 
    return("{"
@@ -302,6 +425,7 @@ string BuildJson()
       + ",\"terminal\":"    + term
       + ",\"capybara\":"    + capy
       + ",\"today\":"       + TodayJson()
+      + ",\"chart\":"       + ChartJson()
       + ",\"orders\":["     + orders + "]"
       + "}");
   }

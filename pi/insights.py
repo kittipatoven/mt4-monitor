@@ -110,6 +110,7 @@ class Tracker:
     def _reset(self, login):
         self.login = login
         self.day, self.max_dd, self.max_dd_at = None, 0.0, None
+        self.month, self.max_dd_month = None, 0.0
         self.day_behind_since = None
         self.held = None                              # (kind, text, level, shown since)
         self.known = set()
@@ -126,6 +127,7 @@ class Tracker:
                 s = json.load(f)
             self.login, self.day = s["login"], s["day"]
             self.max_dd, self.max_dd_at = float(s["max_dd"]), s["max_dd_at"]
+            self.month, self.max_dd_month = s.get("month"), float(s.get("max_dd_month", 0.0))
             self.lots.extend(float(v) for v in s["lots"])
             self.known = {int(t) for t in s.get("known", [])}
         except FileNotFoundError:
@@ -149,7 +151,8 @@ class Tracker:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"login": self.login, "day": self.day, "max_dd": self.max_dd,
                            "max_dd_at": self.max_dd_at, "lots": list(self.lots),
-                           "known": sorted(self.known)}, f)
+                           "known": sorted(self.known), "month": self.month,
+                           "max_dd_month": self.max_dd_month}, f)
             os.replace(tmp, self._path)
         except OSError as exc:
             log.warning("state not saved (kept in memory): %s", exc)
@@ -180,9 +183,13 @@ class Tracker:
             day = time.strftime("%Y-%m-%d", wall)
             if self._new_day(day, now):
                 self.day, self.max_dd, self.max_dd_at, self._dirty = day, 0.0, None, True
+                if day[:7] != self.month:                  # a new month (its first day seen)
+                    self.month, self.max_dd_month = day[:7], 0.0
             dd = drawdown_pct(acc)
             if dd > self.max_dd + 0.005:
                 self.max_dd, self.max_dd_at, self._dirty = dd, time.strftime("%H:%M", wall), True
+            if dd > self.max_dd_month + 0.005:
+                self.max_dd_month, self._dirty = dd, True
 
             market = {o["ticket"]: o for o in data.get("orders", []) if o["type"] in (0, 1)}
             fresh = self.last is None or now - self.last > GAP_SECONDS
@@ -206,12 +213,12 @@ class Tracker:
     def view(self, data, hist, now, thai=True):
         """Everything the screen needs: risk, max drawdown and one headline (text, level)."""
         with self._lock:
-            max_dd, max_at = self.max_dd, self.max_dd_at
+            max_dd, max_at, max_month = self.max_dd, self.max_dd_at, self.max_dd_month
             spike = max(self.spikes.values(), key=lambda v: v[1], default=None)
             burst = sum(1 for t in self.new_times if now - t <= config.BURST_SECONDS)
         r = risk(data)
         kind, text, level = self._headline(data, hist, now, r, spike, burst, thai)
-        return {"risk": r, "max_dd": max_dd, "max_dd_at": max_at,
+        return {"risk": r, "max_dd": max_dd, "max_dd_at": max_at, "max_dd_month": max_month,
                 "headline": self._hold(kind, text, level, now)}
 
     def _hold(self, kind, text, level, now):
