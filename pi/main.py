@@ -98,6 +98,10 @@ def merge_chart(data, old):
             cur = bars[start] = [start, last, max(last, bid), min(last, bid), bid]
         cur[2], cur[3], cur[4] = max(cur[2], bid), min(cur[3], bid), bid
     ch["bars"] = [bars[t] for t in sorted(bars)][-200:]
+    if "objects" not in ch:                      # sent only when they change: keep the last ones
+        same = prev.get("symbol") == ch["symbol"]
+        ch["objects"] = prev.get("objects", []) if same else []
+        ch["labels"] = prev.get("labels", []) if same else []
 
 
 def account_notice(now):
@@ -130,6 +134,35 @@ def _num(value):
     if not math.isfinite(value):             # JSON NaN / Infinity
         raise ValueError
     return float(value)
+
+
+OBJECT_FIELDS = {"h": "niis", "v": "ii", "t": "ininiii", "r": "inini", "x": "insii", "a": "inii"}  # n number, i int, s text
+
+
+def clean_objects(items):
+    """Chart objects from MonitorEA: a kind letter and fixed fields, checked one by one."""
+    if not isinstance(items, list) or len(items) > 600:
+        raise ValueError
+    out = []
+    for o in items:
+        if not isinstance(o, list) or not o or o[0] not in OBJECT_FIELDS or len(o) != len(OBJECT_FIELDS[o[0]]) + 1:
+            raise ValueError
+        row = [o[0]]
+        for kind, v in zip(OBJECT_FIELDS[o[0]], o[1:]):
+            row.append(str(v)[:120] if kind == "s" else int(_num(v)) if kind == "i" else _num(v))
+        out.append(row)
+    return out
+
+
+def clean_labels(items):
+    if not isinstance(items, list) or len(items) > 300:
+        raise ValueError
+    out = []
+    for x in items:
+        if not isinstance(x, list) or len(x) != 5:
+            raise ValueError
+        out.append([int(_num(x[0])), int(_num(x[1])), int(_num(x[2])), str(x[3])[:120], int(_num(x[4]))])
+    return out
 
 
 def week_labels():
@@ -202,6 +235,11 @@ def validate(payload):
                                         "week_labels": week_labels(),
                                         **{k: _num(st.get(k)) for k in ("buy", "sell", "month")},
                                         **{k: int(_num(st.get(k))) for k in ("closed", "wins")}}
+                if "hours" in st:                # MonitorEA 1.42+: last 30 days by hour of closing
+                    if len(st["hours"]) != 24 or len(st.get("hour_n") or []) != 24:
+                        raise ValueError
+                    clean["month_stats"]["hours"] = [_num(v) for v in st["hours"]]
+                    clean["month_stats"]["hour_n"] = [int(_num(v)) for v in st["hour_n"]]
             payload["today"] = clean
         except (TypeError, ValueError):
             return None, "today fields invalid"
@@ -235,6 +273,15 @@ def validate(payload):
             day = chart.get("day")
             if isinstance(day, list) and len(day) == 3:
                 c["day"] = [_num(v) for v in day]
+            c["gmt_offset"] = int(_num(chart.get("gmt_offset", 0)))
+            rng = chart.get("range")             # MonitorEA 1.42+: today's high / low, ATR, stop-out
+            if isinstance(rng, list) and len(rng) == 2:
+                c["range"] = [_num(v) for v in rng]
+            for key in ("atr", "stop_out"):
+                if key in chart:
+                    c[key] = _num(chart[key])
+            if "so_mode" in chart:
+                c["so_mode"] = int(_num(chart["so_mode"]))
             closed = chart.get("closed") or []
             if not isinstance(closed, list) or len(closed) > 100:
                 raise ValueError
@@ -243,6 +290,9 @@ def validate(payload):
                 if not isinstance(x, list) or len(x) != 5:
                     raise ValueError
                 c["closed"].append([int(_num(x[0])), _num(x[1]), int(_num(x[2])), _num(x[3]), _num(x[4])])
+            if "objects" in chart:               # MonitorEA 1.43+: what another EA drew on the chart
+                c["objects"] = clean_objects(chart["objects"])
+                c["labels"] = clean_labels(chart.get("labels") or [])
         except (TypeError, ValueError, KeyError):
             return None, "chart fields invalid"
 
@@ -577,7 +627,9 @@ def build_tft_frames(data, received_at, now, tick, hist, ws, notice):
         note = f"magic {magic}" if isinstance(magic, int) and magic >= 0 else ("ทุกออเดอร์" if thai else "all orders")
         extra = [(lambda: tft.render_stats(data, age, tick, ins), None),
                  (lambda: tft.render_price(data, age, tick, ins), None),
+                 (lambda: tft.render_panel(data, age, tick, ins), None),
                  (lambda: tft.render_month(data, age, tick, ins, note), None),
+                 (lambda: tft.render_hours(data, age, tick, ins, note), None),
                  (lambda: tft.render_dashboard(data, age, tick, trend, chart, 0, 1), None)]
         if has_orders:
             extra.append((lambda: tft.render_orders(data, age, tick, 0, 1), None))

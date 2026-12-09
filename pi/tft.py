@@ -13,6 +13,8 @@ import time
 
 from PIL import Image, ImageDraw, ImageFont
 
+import config
+
 W, H = 480, 320
 
 # --- Theme ---------------------------------------------------------------
@@ -400,6 +402,63 @@ def week_bars(d, box, weeks, labels):
     d.line((x0, zero, x1, zero), fill=MUTED, width=1)
 
 
+def render_hours(data, age, tick, ins, magic_note=""):
+    """Tap page: closed profit of the last 30 days by local hour of day, and by market session."""
+    im, d = new_page()
+    status_bar(d, data, age, tick)
+    st = (data.get("today") or {}).get("month_stats") or {}
+    thai = has_thai()
+    if not st.get("hours"):
+        msg = "ต้องใช้ MonitorEA 1.42" if thai else "Needs MonitorEA 1.42"
+        d.text((W // 2, 170), msg, font=text_font(msg, 20), fill=MUTED, anchor="mm")
+        headline_bar(d, 290, ins)
+        return im
+    hours, counts = st["hours"], st["hour_n"]
+    now_h = time.localtime().tm_hour
+    card(d, (14, 40, W - 14, 212), radius=8)
+    t = "กำไรตามชั่วโมงที่ปิด · 30 วัน" if thai else "PROFIT BY HOUR CLOSED · 30 DAYS"
+    d.text((24, 45), t, font=text_font(t, 12), fill=MUTED)
+    if magic_note:
+        d.text((W - 24, 46), magic_note, font=text_font(magic_note, 9), fill=MUTED, anchor="ra")
+    x0, x1, top, bottom = 24, W - 24, 70, 186
+    hi, lo = max(0.0, *hours), min(0.0, *hours)
+    span = (hi - lo) or 1.0
+    zero = top + (bottom - top) * hi / span if hi > lo else bottom
+    slot = (x1 - x0) / 24
+    best, worst = max(range(24), key=lambda i: hours[i]), min(range(24), key=lambda i: hours[i])
+    for i, v in enumerate(hours):
+        cx = round(x0 + slot * (i + 0.5))
+        yv = zero - (bottom - top) * v / span
+        bar = (cx - 6, round(min(yv, zero)), cx + 6, round(max(yv, zero)))
+        if bar[3] > bar[1]:
+            d.rectangle(bar, fill=GREEN if v > 0 else RED)
+        if i == now_h:                                 # the hour we are in now
+            d.rectangle((cx - 8, top - 4, cx + 8, bottom + 2), outline=TEXT)
+        if i in (best, worst) and abs(v) >= 0.005:
+            d.text((cx, yv - 2 if v >= 0 else yv + 2), short_money(v), font=font("bold", 9), fill=TEXT,
+                   anchor="mb" if v >= 0 else "mt")
+        if i % 3 == 0:
+            d.text((cx, 205), f"{i:02d}", font=font("regular", 9), fill=TEXT if i == now_h else MUTED, anchor="mb")
+    d.line((x0, zero, x1, zero), fill=MUTED, width=1)
+
+    # by session: the same hours grouped (local time; London and New York overlap)
+    off = time.localtime().tm_gmtoff // 3600
+    cw = (W - 28 - 2 * 6) // 3
+    for i, (name, start, end, c) in enumerate(SESSIONS):
+        local = [(h + off) % 24 for h in range(start, end)]
+        total, n = sum(hours[h] for h in local), sum(counts[h] for h in local)
+        x = 14 + i * (cw + 6)
+        card(d, (x, 218, x + cw, 284), radius=8)
+        d.rectangle((x + 10, 226, x + 16, 232), fill=c)
+        d.text((x + 22, 229), f"{name} {local[0]:02d}-{(local[-1] + 1) % 24:02d}", font=font("bold", 10), fill=MUTED, anchor="lm")
+        v = signed(total)
+        d.text((x + 10, 246), v, font=fit_font(d, v, "bold", 17, cw - 20, 10), fill=pl_colour(total))
+        sub = (f"{n} ไม้" if thai else f"{n} orders") + (f" · {total / n:+.2f}/" + ("ไม้" if thai else "order") if n else "")
+        d.text((x + 10, 268), sub, font=text_font(sub, 10), fill=MUTED)
+    headline_bar(d, 290, ins)
+    return im
+
+
 def render_month(data, age, tick, ins, magic_note=""):
     """Tap page: 30-day running profit, last 8 weeks, BUY / SELL split and this month's numbers."""
     im, d = new_page()
@@ -528,6 +587,150 @@ def chart_levels(ch, orders, fmt):
     return tags, info, {}
 
 
+def risk_levels(ch, acc, orders, now):
+    """Prices where floating loss reaches the danger / double-danger level, and stop-out.
+
+    Straight lines from the open orders of this symbol only: more orders move them closer."""
+    k = ch.get("tick_value", 0) / ch["tick_size"] if ch.get("tick_size") else 0.0
+    exposure = sum((1 if o["type"] == 0 else -1) * o["lots"] * k for o in orders)   # money per 1.0 of price
+    if not exposure or acc["balance"] <= 0:
+        return []
+    out = []
+    for pct in (config.RISK_DD_DANGER, config.RISK_DD_DANGER * 2):
+        if pct > 0:
+            p = now + (-pct / 100 * acc["balance"] - acc["profit"]) / exposure
+            if (p - now) * exposure < 0:
+                out.append((p, f"-{pct:g}%"))
+    so, margin = ch.get("stop_out"), acc.get("margin", 0.0)
+    if so and margin > 0:
+        target = so * margin / 100 if ch.get("so_mode", 0) == 0 else so
+        p = now + (target - acc["equity"]) / exposure
+        if (p - now) * exposure < 0 and abs(p - now) < now:     # a stop-out further than 100 % away is noise
+            out.append((p, "SO"))
+    return out
+
+
+SESSIONS = (("Asia", 0, 9, BLUE), ("LDN", 7, 16, AMBER), ("NY", 12, 21, GREEN))   # GMT hours
+
+
+def mt4_colour(c, fallback=MUTED):
+    """MT4 colours are 0x00BBGGRR; -1 is 'none'."""
+    if c is None or c < 0:
+        return fallback
+    return (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+
+
+ARROWS_UP, ARROWS_DOWN = {233, 225, 241, 217, 221, 236}, {234, 226, 242, 218, 222, 238}
+
+
+def draw_objects(im, box, bars, objects, X, Y, slot, step):
+    """Mirror another EA's chart objects inside the plot box. Returns (draw_back, draw_front)."""
+    import bisect
+    x0, y0, x1, y1 = box
+    times = [b[0] for b in bars]
+
+    def tx(t):                                   # time -> x, also between and past candles
+        if not times:
+            return None
+        i = bisect.bisect_right(times, t) - 1
+        if i < 0:
+            return x0 + (t - times[0]) / step * slot + slot / 2
+        return X(i) + (t - times[i]) / step * slot
+
+    layer_b = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    layer_f = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    db, df = ImageDraw.Draw(layer_b), ImageDraw.Draw(layer_f)
+    f9 = font("regular", 9)
+    for o in objects:
+        k = o[0]
+        if k == "r":
+            xa, xb = sorted((tx(o[1]), tx(o[3])))
+            ya, yb = sorted((Y(o[2]), Y(o[4])))
+            db.rectangle((xa, ya, xb, yb), fill=mt4_colour(o[5]) + (60,))
+        elif k == "v":
+            x = tx(o[1])
+            db.line((x, y0, x, y1), fill=mt4_colour(o[2]) + (140,))
+        elif k == "h":
+            y, c = Y(o[1]), mt4_colour(o[2])
+            if o[3]:
+                dashed_hline(db, x0, x1, y, c + (200,), 4, 4)
+            else:
+                db.line((x0, y, x1, y), fill=c + (200,))
+            if o[4]:
+                df.text((x0 + 60, y - 1), o[4], font=text_font(o[4], 9), fill=c + (255,), anchor="lb")
+        elif k == "t":
+            xa, ya, xb, yb = tx(o[1]), Y(o[2]), tx(o[3]), Y(o[4])
+            if o[7] and xb != xa:                       # ray to the right edge
+                yb = ya + (yb - ya) * (x1 - xa) / (xb - xa)
+                xb = x1
+            c = mt4_colour(o[5]) + (170,)
+            if o[6]:
+                n = max(1, int(abs(xb - xa) // 6))
+                for j in range(0, n, 2):
+                    db.line((xa + (xb - xa) * j / n, ya + (yb - ya) * j / n,
+                             xa + (xb - xa) * (j + 1) / n, ya + (yb - ya) * (j + 1) / n), fill=c)
+            else:
+                db.line((xa, ya, xb, yb), fill=c)
+        elif k == "x":
+            df.text((tx(o[1]), Y(o[2])), o[3], font=text_font(o[3], 9), fill=mt4_colour(o[4], TEXT) + (255,), anchor="lm")
+        elif k == "a":
+            x, y, c = tx(o[1]), Y(o[2]), mt4_colour(o[4], TEXT) + (255,)
+            if o[3] in ARROWS_UP:
+                df.polygon([(x - 3, y + 4), (x + 3, y + 4), (x, y - 2)], fill=c)
+            elif o[3] in ARROWS_DOWN:
+                df.polygon([(x - 3, y - 4), (x + 3, y - 4), (x, y + 2)], fill=c)
+            else:
+                df.ellipse((x - 2, y - 2, x + 2, y + 2), fill=c)
+
+    def paste(layer):
+        def go():                                   # only inside the plot, nothing spills over
+            region = layer.crop((x0 + 1, y0 + 1, x1, y1))
+            im.paste(region, (x0 + 1, y0 + 1), region)
+        return go
+    return paste(layer_b), paste(layer_f)
+
+
+def render_panel(data, age, tick, ins):
+    """Tap page: the text the trading EA shows on its chart (status, news, buttons), row by row."""
+    im, d = new_page()
+    status_bar(d, data, age, tick)
+    labels = ((data.get("chart") or {}).get("labels")) or []
+    thai = has_thai()
+    card(d, (14, 40, W - 14, 284), radius=8)
+    t = "ข้อความบนกราฟของ EA" if thai else "TEXT ON THE EA'S CHART"
+    d.text((24, 45), t, font=text_font(t, 12), fill=MUTED)
+    if not labels:
+        msg = "ไม่มีข้อความ (ต้องใช้ MonitorEA 1.43)" if thai else "Nothing to show (needs MonitorEA 1.43)"
+        d.text((W // 2, 160), msg, font=text_font(msg, 15), fill=MUTED, anchor="mm")
+        headline_bar(d, 290, ins)
+        return im
+    rows = []
+    for x, y, corner, text, colour in sorted(labels, key=lambda l: (l[2], l[1], l[0])):
+        if rows and rows[-1][0] == corner and abs(rows[-1][1] - y) <= 6:
+            rows[-1][2].append((text, colour))
+        else:
+            rows.append([corner, y, [(text, colour)]])
+    y = 66
+    for _, _, parts in rows:
+        if y > 272:
+            break
+        x = 24
+        for text, colour in parts:
+            c = mt4_colour(colour, TEXT)
+            if sum(c) < 120:                         # dark text meant for a light panel
+                c = TEXT
+            room = W - 38 - x
+            if room <= 20:
+                break
+            kind = "thai" if any("฀" <= ch <= "๿" for ch in text) else "bold"
+            f = fit_font(d, text, kind, 13, room, 8)
+            d.text((x, y), text, font=f, fill=c, anchor="lm")
+            x += min(text_w(d, text, f), room) + 10
+        y += 17
+    headline_bar(d, 290, ins)
+    return im
+
+
 def render_price(data, age, tick, ins):
     """Full-screen chart of the traded symbol, close to the MT4 chart: candles, EMA19, every open
     order, average / break-even / take profit, yesterday's high-low, pivots and closed-trade marks."""
@@ -543,15 +746,23 @@ def render_price(data, age, tick, ins):
     fmt = lambda v: f"{v:,.{digits}f}"
     allbars = ch["bars"]
     line = ema([b[4] for b in allbars])
+    fast = ema([b[4] for b in allbars], 4)
     show = min(len(allbars), 120 if len(allbars) > 120 else len(allbars) - min(19, len(allbars) // 3))
-    bars, line = allbars[-show:], line[-show:]
+    bars, line, fast = allbars[-show:], line[-show:], fast[-show:]
     orders = [o for o in data.get("orders", []) if o["symbol"] == sym and o["type"] in (0, 1)]
     tags, info, pivots = chart_levels(ch, orders, fmt)
+    risks = risk_levels(ch, data["account"], orders, (bid + ask) / 2)
 
     # header
     d.text((10, 45), sym, font=font("bold", 14), fill=TEXT, anchor="lm")
     x = 10 + text_w(d, sym, font("bold", 14)) + 6
     d.text((x, 46), ch.get("tf", ""), font=font("bold", 10), fill=MUTED, anchor="lm")
+    x += text_w(d, ch.get("tf", ""), font("bold", 10)) + 10
+    if ch.get("atr") and ch.get("range"):                # how far the day has already moved
+        moved = ch["range"][0] - ch["range"][1]
+        pct = moved / ch["atr"] * 100
+        txt = f"ATR {ch['atr']:,.{min(digits, 2)}f} · {'วันนี้' if thai else 'today'} {moved:,.{min(digits, 2)}f} ({pct:.0f}%)"
+        d.text((x, 46), txt, font=text_font(txt, 11), fill=AMBER if pct >= 100 else MUTED, anchor="lm")
     gap = ask - bid
     spread = f"{gap:.2f}" if digits <= 3 else f"{gap / (10 ** -digits * 10):.1f}p"
     step = bars[-1][0] - bars[-2][0] if len(bars) > 1 else 60
@@ -567,7 +778,7 @@ def render_price(data, age, tick, ins):
     x0, y0, x1, y1 = 6, 56, W - 96, H - 14
     levels = [b[2] for b in bars] + [b[3] for b in bars] + [bid, ask] + [o["open_price"] for o in orders if o.get("open_price")]
     lo, hi = min(levels), max(levels)
-    near = [v for v, *_ in tags] + list(pivots.values())
+    near = [v for v, *_ in tags] + list(pivots.values()) + [v for v, _ in risks]
     span0 = hi - lo or 10 ** -digits * 50
     for v in near:                                   # include levels that are close, not far ones
         if lo - span0 * .6 <= v <= hi + span0 * .6:
@@ -587,13 +798,32 @@ def render_price(data, age, tick, ins):
     slot = (x1 - x0) / len(bars)
     body = max(1, int(slot * 0.7))
     X = lambda i: x0 + slot * (i + 0.5)
+    objects = ch.get("objects") or []
+    back, front = draw_objects(im, (x0, y0, x1, y1), bars, objects, X, Y, slot, step)
+    back()
     for i, (_, o, h, l, c) in enumerate(bars):
         cx, colour = int(X(i)), GREEN if c >= o else RED
         d.line((cx, Y(h), cx, Y(l)), fill=colour)
         top, bot = sorted((Y(o), Y(c)))
         d.rectangle((cx - body // 2, top, cx - body // 2 + body - 1, max(bot, top + 1)), fill=colour)
-    d.line([(X(i), Y(v)) for i, v in enumerate(line)], fill=(190, 120, 255), width=1)
-    d.text((x0 + 3, y1 - 3), "EMA19", font=font("regular", 9), fill=(190, 120, 255), anchor="lb")
+    d.line([(X(i), Y(v)) for i, v in enumerate(fast)], fill=(190, 120, 255), width=1)
+    d.line([(X(i), Y(v)) for i, v in enumerate(line)], fill=(235, 150, 60), width=1)
+    front()
+    for row, (_, start, end, c) in enumerate(SESSIONS):   # one thin row per market session
+        y = y1 - 3 - row * 3
+        for i, b in enumerate(bars):
+            h = (b[0] - ch.get("gmt_offset", 0)) // 3600 % 24
+            if start <= h < end:
+                d.line((X(i) - slot / 2, y, X(i) + slot / 2, y), fill=tuple(v // 2 for v in c), width=2)
+    f9 = font("regular", 9)                            # legend, bottom right (pivot labels sit on the left)
+    parts = [("EMA4", (190, 120, 255), None), ("EMA19", (235, 150, 60), None)] + [(name, MUTED, tuple(v // 2 for v in c)) for name, _, _, c in SESSIONS]
+    lx = x1 - 4 - sum(text_w(d, t, f9) + (9 if box else 0) + 8 for t, _, box in parts)
+    for t, ink, box in parts:
+        if box:
+            d.rectangle((lx, y1 - 18, lx + 6, y1 - 14), fill=box)
+            lx += 9
+        d.text((lx, y1 - 11), t, font=f9, fill=ink, anchor="lb")
+        lx += text_w(d, t, f9) + 8
 
     # open orders: one line each, numbered from the oldest
     for n, o in enumerate(sorted(orders, key=lambda o: (o.get("open_time") or 0, o["ticket"])), 1):
@@ -609,7 +839,8 @@ def render_price(data, age, tick, ins):
     # closed orders: a dot where they closed, profit of each minute's group
     t0, t1 = bars[0][0], bars[-1][0] + step
     groups = {}
-    for t, price, typ, lots, net in ch.get("closed", []):
+    has_texts = any(o[0] == "x" for o in objects)      # the EA writes its own "closed" notes
+    for t, price, typ, lots, net in ([] if has_texts else ch.get("closed", [])):
         if t0 <= t <= t1:
             g = groups.setdefault(t // 60, [t, price, 0.0, 0])
             g[2] += net
@@ -621,6 +852,11 @@ def render_price(data, age, tick, ins):
         d.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=colour, outline=BG)
         txt = f"{signed(net)}" + (f" ({count})" if count > 1 else "")
         d.text((cx + 5, cy + 1), txt, font=font("bold", 9), fill=colour, anchor="lm")
+
+    for v, label in risks:
+        if lo < v < hi:
+            dashed_hline(d, x0, x1, Y(v), RED, 2, 3)
+            d.text((x0 + 3, Y(v) - 1), f"{label} {fmt(v)}", font=font("bold", 9), fill=RED, anchor="lb")
 
     # right edge: tags pushed apart so none overlap, live price always on top
     for v, label, c in tags:
@@ -647,11 +883,15 @@ def render_price(data, age, tick, ins):
 
     if info:                                         # order summary, like the EA's box near the price
         text, pl = info
-        f = font("bold", 11)
-        w = text_w(d, text, f) + 14
-        d.rounded_rectangle((x0 + 4, y0 + 4, x0 + 4 + w, y0 + 22), radius=4, fill=(60, 18, 22) if pl < 0 else (14, 52, 32),
+        f, f2 = font("bold", 11), font("bold", 10)
+        ladder = "   ".join(f"{label} @ {fmt(v)}" for v, label in risks)
+        w = max(text_w(d, text, f), text_w(d, ladder, f2) if ladder else 0) + 14
+        h = 34 if ladder else 18
+        d.rounded_rectangle((x0 + 4, y0 + 4, x0 + 4 + w, y0 + 4 + h), radius=4, fill=(60, 18, 22) if pl < 0 else (14, 52, 32),
                             outline=pl_colour(pl) if pl else LINE)
         d.text((x0 + 11, y0 + 13), text, font=f, fill=TEXT, anchor="lm")
+        if ladder:                                   # where the price would hurt: danger, double danger, stop-out
+            d.text((x0 + 11, y0 + 29), ladder, font=f2, fill=(255, 150, 150), anchor="lm")
     for i in (0, len(bars) // 3, 2 * len(bars) // 3, len(bars) - 1):
         t = time.strftime("%H:%M", time.gmtime(bars[i][0] + ch.get("tz", 0)))
         d.text((X(i), H - 2), t, font=font("regular", 9), fill=MUTED, anchor="mb")
