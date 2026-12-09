@@ -462,7 +462,7 @@ def render_month(data, age, tick, ins, magic_note=""):
             (T("เฉลี่ย/ไม้", "Avg/order"), signed(st["month"] / n) if n else "-", pl_colour(st["month"] / n) if n else TEXT),
             (T("ชนะ", "Won"), f"{st['wins'] / n * 100:.0f}%" if n else "-", TEXT),
             (T("รวม", "Total"), signed(st["month"]), pl_colour(st["month"])),
-            (T("ติดลบสูงสุด", "Max loss"), f"-{ins.get('max_dd_month', 0):.2f}%", TEXT))
+            (T("ติดลบสูงสุด", "Max loss"), (f"-{ins.get('max_dd_month', 0):.2f}%" if ins.get("max_dd_month", 0) >= 0.005 else "0.00%"), TEXT))
     for i, (label, value, c) in enumerate(rows):
         y = 186 + i * 19
         d.text((316, y), label, font=text_font(label, 12), fill=MUTED, anchor="lm")

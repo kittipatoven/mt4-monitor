@@ -69,21 +69,36 @@ def set_snapshot(data, now=None):
     _redraw.set()
 
 
+TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
+LIVE_WINDOW = 180          # the newest candles come from the live price, older ones from MT4
+
+
 def merge_chart(data, old):
-    """MonitorEA sends candles only now and then: reuse the last ones and move the newest
-    candle with the live price, so the chart keeps up every second."""
+    """Keep the chart current every second.
+
+    MT4 hands an EA the candles of another chart's symbol late and with gaps, so the Pi
+    builds the newest candles itself from the live price (sent every second) and takes
+    older candles from MonitorEA, which sends them only now and then."""
     ch = data.get("chart")
     if not ch:
         return
     prev = (old or {}).get("chart") or {}
-    if not ch.get("bars"):
-        if prev.get("bars") and (prev["symbol"], prev["tf"]) == (ch["symbol"], ch["tf"]):
-            ch["bars"] = [list(b) for b in prev["bars"]]
-        else:
-            ch["bars"] = []
-    if ch["bars"]:
-        last = ch["bars"][-1]
-        last[2], last[3], last[4] = max(last[2], ch["bid"]), min(last[3], ch["bid"]), ch["bid"]
+    step = TF_SECONDS.get(ch["tf"], 60)
+    now = ch.get("server_time") or 0
+    bars = {}
+    if prev.get("bars") and (prev["symbol"], prev["tf"]) == (ch["symbol"], ch["tf"]):
+        bars = {b[0]: list(b) for b in prev["bars"]}
+    for b in ch.get("bars") or []:
+        if b[0] not in bars or not now or b[0] < now - LIVE_WINDOW:
+            bars[b[0]] = list(b)
+    if now:
+        start, bid = now - now % step, ch["bid"]
+        cur = bars.get(start)
+        if cur is None:
+            last = bars[max(bars)][4] if bars else bid   # open where the previous candle closed
+            cur = bars[start] = [start, last, max(last, bid), min(last, bid), bid]
+        cur[2], cur[3], cur[4] = max(cur[2], bid), min(cur[3], bid), bid
+    ch["bars"] = [bars[t] for t in sorted(bars)][-200:]
 
 
 def account_notice(now):
@@ -122,7 +137,7 @@ def week_labels():
     """Names of the last 8 weeks (Monday dates), matching MonitorEA's week buckets."""
     now = time.time()
     monday = now - time.localtime(now).tm_wday * 86400
-    names = [time.strftime("%d %b", time.localtime(monday - 7 * 86400 * (7 - i))).lstrip("0") for i in range(7)]
+    names = [time.strftime("%d/%m", time.localtime(monday - 7 * 86400 * (7 - i))).lstrip("0") for i in range(7)]
     return names + ["THIS"]
 
 
