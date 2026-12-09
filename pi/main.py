@@ -98,6 +98,10 @@ def merge_chart(data, old):
             cur = bars[start] = [start, last, max(last, bid), min(last, bid), bid]
         cur[2], cur[3], cur[4] = max(cur[2], bid), min(cur[3], bid), bid
     ch["bars"] = [bars[t] for t in sorted(bars)][-200:]
+    spreads = (prev.get("spreads") or [])[-299:] if prev.get("symbol") == ch["symbol"] else []
+    spreads.append(ch["ask"] - ch["bid"])             # recent spreads: a wide one stands out
+    ch["spreads"] = spreads
+    ch["spread_usual"] = sorted(spreads)[len(spreads) // 2] if len(spreads) >= 30 else None
     if "objects" not in ch:                      # sent only when they change: keep the last ones
         same = prev.get("symbol") == ch["symbol"]
         ch["objects"] = prev.get("objects", []) if same else []
@@ -693,6 +697,30 @@ def is_urgent(data, received_at, now):
             or term.get("trade_allowed") is False or insights.risk(data)["level"] == insights.DANGER)
 
 
+def page_name(draw):
+    """Which page a frame draws (frames are built anew every second, so pins go by name)."""
+    code = getattr(draw, "__code__", None)
+    return next((n for n in (code.co_names if code else ()) if n.startswith("render_")), None)
+
+
+def load_pin():
+    try:
+        with open(os.path.join(config.STATE_DIR, "pin.txt"), encoding="ascii") as f:
+            return f.read().strip() or None
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def save_pin(name):
+    if not config.STATE_DIR:
+        return
+    try:
+        with open(os.path.join(config.STATE_DIR, "pin.txt"), "w", encoding="ascii") as f:
+            f.write(name or "")
+    except OSError as exc:
+        log.warning("pin not saved: %s", exc)
+
+
 def tft_loop(stop_event):
     """Draw when data arrives or the screen is tapped, and at least once a second."""
     import tft
@@ -700,6 +728,7 @@ def tft_loop(stop_event):
     index, page_started, tick = 0, 0.0, 0
     hold_until = 0.0                    # after a tap, stay on the chosen page a while
     gestures, menu = queue.SimpleQueue(), power.Menu()
+    pinned, shown, hint_until = load_pin(), None, 0.0      # a page kept on screen (survives restarts)
     thai = config.LANG == "th" and tft.has_thai()
     if not config.TFT_PREVIEW:
         def on_gesture(kind):
@@ -720,7 +749,14 @@ def tft_loop(stop_event):
             while not gestures.empty():
                 meaning = menu.gesture(gestures.get(), now)
                 if meaning == "page":
-                    next_page = True
+                    if pinned:
+                        hint_until = now + 3                 # a tap does not leave a kept page: say how
+                    else:
+                        next_page = True
+                elif meaning == "pin":
+                    pinned = None if pinned else shown
+                    save_pin(pinned)
+                    log.info("touch screen: %s", f"keep page {pinned}" if pinned else "page released")
                 elif meaning in ("reboot", "poweroff"):
                     log.info("touch screen: %s", meaning)
                     _tracker.flush()
@@ -735,13 +771,25 @@ def tft_loop(stop_event):
                 stop_event.wait(1)
                 continue
             if menu.mode != "pages":
-                out.show(tft.render_power_menu(power.ITEMS, menu.index, thai) if menu.mode == "menu"
+                items = [(a, "Unpin page", "เลิกค้างหน้า") if a == "pin" and pinned else (a, en, th)
+                         for a, en, th in power.ITEMS]
+                out.show(tft.render_power_menu(items, menu.index, thai) if menu.mode == "menu"
                          else tft.Image.new("RGB", (tft.W, tft.H)))
                 _redraw.wait(1)
                 _redraw.clear()
                 continue
             frames = build_tft_frames(data, received_at, now, tick, get_history(),
                                       read_wifi_state(), account_notice(now))
+            names = [page_name(f[0]) for f in frames]
+            if pinned and pinned in names:               # kept page: no rotation, no alert pages
+                index = names.index(pinned)
+                im = frames[index][0]()
+                out.show(tft.pin_badge(im, now < hint_until, is_urgent(data, received_at, now), thai))
+                shown = pinned
+                tick += 1
+                _redraw.wait(1)
+                _redraw.clear()
+                continue
             if next_page:                             # tap = next page, then hold it 20 s
                 index, page_started, hold_until = (index + 1) % len(frames), now, now + 20
             if index >= len(frames):
@@ -751,6 +799,7 @@ def tft_loop(stop_event):
                 while frames[index][1] is None:       # tap-only pages are skipped when rotating
                     index = (index + 1) % len(frames)
             out.show(frames[index][0]())
+            shown = names[index]
             tick += 1
         except OSError as exc:  # framebuffer missing (driver not loaded yet): retry
             log.warning("TFT error: %s (retrying)", exc)
