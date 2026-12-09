@@ -8,6 +8,7 @@ import os
 
 # (action, English, Thai); the harmless choice is first, so it is the one selected at start
 ITEMS = (("cancel", "Cancel", "ยกเลิก"),
+         ("pin", "Keep this page", "ค้างหน้านี้"),
          ("screen_off", "Screen off", "ปิดหน้าจอ"),
          ("reboot", "Restart the Pi", "รีสตาร์ต Pi"),
          ("poweroff", "Shut down the Pi", "ปิดเครื่อง Pi"))

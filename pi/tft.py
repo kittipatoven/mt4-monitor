@@ -1181,20 +1181,39 @@ def text_font(text, size):
     return font("thai" if any("\u0e00" <= ch <= "\u0e7f" for ch in text) else "bold", size)
 
 
+def pin_badge(im, pinned_hint=False, urgent=False, thai=True):
+    """A kept (pinned) page: small pin mark; a red frame if something urgent is going on."""
+    d = ImageDraw.Draw(im)
+    if urgent:
+        d.rectangle((0, 0, W - 1, H - 1), outline=RED, width=3)
+    d.rounded_rectangle((W - 30, H - 22, W - 6, H - 4), radius=5, fill=(40, 52, 70))
+    d.ellipse((W - 22, H - 19, W - 14, H - 11), fill=AMBER)          # pin head
+    d.line((W - 18, H - 11, W - 18, H - 6), fill=AMBER, width=2)     # pin needle
+    if pinned_hint:
+        text = "ค้างหน้านี้อยู่ · กดค้าง 3 วิ แล้วเลือก \"เลิกค้างหน้า\"" if thai else "Page kept · hold 3 s and choose \"Unpin page\""
+        f = text_font(text, 14)
+        w = text_w(d, text, f) + 24
+        d.rounded_rectangle((W // 2 - w // 2, H - 52, W // 2 + w // 2, H - 24), radius=8, fill=(30, 40, 56), outline=AMBER)
+        d.text((W // 2, H - 38), text, font=f, fill=TEXT, anchor="mm")
+    return im
+
+
 def render_power_menu(items, index, thai):
     """items: (action, English, Thai). A tap moves the selection, a hold confirms it."""
     im, d = new_page()
     power_icon(d, 34, 26, 11, TEXT, 3)
     title = "เมนูเปิด/ปิด" if thai else "POWER"
     d.text((56, 26), title, font=text_font(title, 20), fill=TEXT, anchor="lm")
-    colours = {"cancel": GREEN, "screen_off": BLUE, "reboot": AMBER, "poweroff": RED}
+    colours = {"cancel": GREEN, "pin": (180, 140, 255), "screen_off": BLUE, "reboot": AMBER, "poweroff": RED}
+    step = min(55, 232 // max(1, len(items)))         # five items still fit above the hint
     for i, (action, en, th) in enumerate(items):
-        y, c, on = 52 + i * 55, colours[action], i == index
-        d.rounded_rectangle((14, y, W - 14, y + 48), radius=10, fill=tuple(v // 4 for v in c) if on else CARD,
+        y, c, on = 52 + i * step, colours.get(action, TEXT), i == index
+        d.rounded_rectangle((14, y, W - 14, y + step - 7), radius=10, fill=tuple(v // 4 for v in c) if on else CARD,
                             outline=c if on else LINE, width=3 if on else 1)
-        d.ellipse((32, y + 17, 46, y + 31), fill=c if on else None, outline=c, width=2)
+        mid = y + (step - 7) / 2
+        d.ellipse((32, mid - 7, 46, mid + 7), fill=c if on else None, outline=c, width=2)
         text = th if thai else en
-        d.text((64, y + 24), text, font=text_font(text, 20), fill=TEXT if on else MUTED, anchor="lm")
+        d.text((64, mid), text, font=text_font(text, 19), fill=TEXT if on else MUTED, anchor="lm")
     hint = "แตะ = เลื่อน   ·   กดค้าง 3 วินาที = ยืนยัน" if thai else "tap = next   ·   hold 3 seconds = confirm"
     d.text((W // 2, 296), hint, font=text_font(hint, 15), fill=MUTED, anchor="mm")
     return im
