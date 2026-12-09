@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.43"
+#property version   "1.44"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -48,6 +48,7 @@ datetime g_chartBar     = 0;
 uint     g_chartAt      = 0;
 int      g_closedCount  = -1;     // closed-order markers, rebuilt when the history changes
 string   g_closedJson   = "[]";
+string   g_objInfo      = "";     // what ObjectsJson found, sent in "monitor" for diagnosis
 string   g_objJson      = "";     // objects another EA drew on the symbol's chart, sent when they change
 uint     g_objAt        = 0;
 
@@ -385,6 +386,7 @@ string ObjectsJson(string sym, int tf, datetime since)
          best = id;
         }
      }
+   g_objInfo = "\"obj_charts\":" + IntegerToString(best >= 0) + ",\"obj_total\":" + IntegerToString(most);
    if(best < 0)
       return("");
    string items = "", labels = "";
@@ -440,6 +442,7 @@ string ObjectsJson(string sym, int tf, datetime since)
       items += (count > 0 ? "," : "") + it;
       count++;
      }
+   g_objInfo += ",\"obj_sent\":" + IntegerToString(count) + ",\"obj_bytes\":" + IntegerToString(StringLen(items) + StringLen(labels));
    string all = ",\"objects\":[" + items + "],\"labels\":[" + labels + "]";
    if(all == g_objJson && GetTickCount() - g_objAt < 60000)
       return("");                                  // unchanged: the Pi keeps the last ones
@@ -521,10 +524,11 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.43\""
+      + "\"version\":\"1.44\""
       + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
       + ",\"stats_magic\":" + IntegerToString(InpStatsMagic)
+      + (g_objInfo != "" ? "," + g_objInfo : "")
       + "}";
 
    return("{"

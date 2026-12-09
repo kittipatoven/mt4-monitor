@@ -136,15 +136,16 @@ def _num(value):
     return float(value)
 
 
+MAX_OBJECTS, MAX_LABELS = 1500, 300
 OBJECT_FIELDS = {"h": "niis", "v": "ii", "t": "ininiii", "r": "inini", "x": "insii", "a": "inii"}  # n number, i int, s text
 
 
 def clean_objects(items):
     """Chart objects from MonitorEA: a kind letter and fixed fields, checked one by one."""
-    if not isinstance(items, list) or len(items) > 600:
+    if not isinstance(items, list):
         raise ValueError
     out = []
-    for o in items:
+    for o in items[:MAX_OBJECTS]:                 # an EA can draw thousands: keep the first ones
         if not isinstance(o, list) or not o or o[0] not in OBJECT_FIELDS or len(o) != len(OBJECT_FIELDS[o[0]]) + 1:
             raise ValueError
         row = [o[0]]
@@ -155,10 +156,10 @@ def clean_objects(items):
 
 
 def clean_labels(items):
-    if not isinstance(items, list) or len(items) > 300:
+    if not isinstance(items, list):
         raise ValueError
     out = []
-    for x in items:
+    for x in items[:MAX_LABELS]:
         if not isinstance(x, list) or len(x) != 5:
             raise ValueError
         out.append([int(_num(x[0])), int(_num(x[1])), int(_num(x[2])), str(x[3])[:120], int(_num(x[4]))])
@@ -826,6 +827,9 @@ def _authorized():
     return bool(config.API_KEY) and hmac.compare_digest(sent, config.API_KEY)
 
 
+_rejects = {}
+
+
 @app.post("/api/update")
 def api_update():
     if not _authorized():
@@ -833,6 +837,10 @@ def api_update():
     payload = request.get_json(silent=True)
     clean, err = validate(payload)
     if err:
+        now = time.monotonic()
+        if _rejects.get(err, -1e9) < now - 300:  # say why, once per 5 minutes per reason
+            _rejects[err] = now
+            log.warning("update rejected: %s (%d bytes)", err, request.content_length or 0)
         return jsonify(ok=False, error=err), 400
     set_snapshot(clean)
     return jsonify(ok=True)
