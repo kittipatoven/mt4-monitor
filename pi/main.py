@@ -70,15 +70,14 @@ def set_snapshot(data, now=None):
 
 
 TF_SECONDS = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
-LIVE_WINDOW = 180          # the newest candles come from the live price, older ones from MT4
 
 
 def merge_chart(data, old):
     """Keep the chart current every second.
 
-    MT4 hands an EA the candles of another chart's symbol late and with gaps, so the Pi
-    builds the newest candles itself from the live price (sent every second) and takes
-    older candles from MonitorEA, which sends them only now and then."""
+    MonitorEA sends candles only on a new bar or every 30 s. MT4's candles win for every
+    closed minute; the running candle also follows the live price sent every second, and
+    the Pi builds candles itself while MT4's are missing or late."""
     ch = data.get("chart")
     if not ch:
         return
@@ -88,11 +87,11 @@ def merge_chart(data, old):
     bars = {}
     if prev.get("bars") and (prev["symbol"], prev["tf"]) == (ch["symbol"], ch["tf"]):
         bars = {b[0]: list(b) for b in prev["bars"]}
-    for b in ch.get("bars") or []:
-        if b[0] not in bars or not now or b[0] < now - LIVE_WINDOW:
-            bars[b[0]] = list(b)
+    start = now - now % step if now else None
+    for b in ch.get("bars") or []:                      # MT4's candle wins, also for the running one
+        bars[b[0]] = list(b)
     if now:
-        start, bid = now - now % step, ch["bid"]
+        bid = ch["bid"]
         cur = bars.get(start)
         if cur is None:
             last = bars[max(bars)][4] if bars else bid   # open where the previous candle closed
