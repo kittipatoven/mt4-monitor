@@ -9,6 +9,7 @@ Read-only like the rest of the project: nothing here can trade.
 """
 import glob
 import os
+import re
 import time
 
 from PIL import Image, ImageDraw, ImageFont
@@ -641,8 +642,13 @@ def draw_objects(im, box, bars, objects, X, Y, slot, step):
     layer_f = Image.new("RGBA", im.size, (0, 0, 0, 0))
     db, df = ImageDraw.Draw(layer_b), ImageDraw.Draw(layer_f)
     f9 = font("regular", 9)
+    near = lambda x, y: (x is None or x0 - 400 <= x <= x1 + 400) and y0 - 400 <= y <= y1 + 400
     for o in objects:
         k = o[0]
+        if k in ("h", "x", "a") and not near(tx(o[1]) if k != "h" else None, Y(o[1] if k == "h" else o[2])):
+            continue                                # far outside the plot: nothing to see, and unsafe to draw
+        if k in ("t", "r") and not (near(tx(o[1]), Y(o[2])) or near(tx(o[3]), Y(o[4]))):
+            continue
         if k == "r":
             xa, xb = sorted((tx(o[1]), tx(o[3])))
             ya, yb = sorted((Y(o[2]), Y(o[4])))
@@ -656,8 +662,8 @@ def draw_objects(im, box, bars, objects, X, Y, slot, step):
                 dashed_hline(db, x0, x1, y, c + (200,), 4, 4)
             else:
                 db.line((x0, y, x1, y), fill=c + (200,))
-            if o[4]:
-                df.text((x0 + 60, y - 1), o[4], font=text_font(o[4], 9), fill=c + (255,), anchor="lb")
+            label = o[4] or f"{o[1]:,.2f}"              # unlabelled levels: show their price
+            df.text((x0 + 60, y - 1), label, font=text_font(label, 9), fill=c + (255,), anchor="lb")
         elif k == "t":
             xa, ya, xb, yb = tx(o[1]), Y(o[2]), tx(o[3]), Y(o[4])
             if o[7] and xb != xa:                       # ray to the right edge
@@ -691,13 +697,33 @@ def draw_objects(im, box, bars, objects, X, Y, slot, step):
 
 
 def render_panel(data, age, tick, ins):
-    """Tap page: the text the trading EA shows on its chart (status, news, buttons), row by row."""
+    """Tap page: text the trading EA writes on its chart that the price chart cannot place:
+    labels (status, buttons) and texts beyond the last candle, such as upcoming news."""
     im, d = new_page()
     status_bar(d, data, age, tick)
-    labels = ((data.get("chart") or {}).get("labels")) or []
+    ch = data.get("chart") or {}
+    labels = [l for l in ch.get("labels") or [] if len(l[3].strip()) > 2]          # drop icons such as "+"
+    last = ch["bars"][-1][0] if ch.get("bars") else 0
+    future = sorted((o for o in ch.get("objects") or [] if o[0] == "x" and last and o[1] > last + 60 and o[3].strip()),
+                    key=lambda o: (o[1], o[2]))
     thai = has_thai()
+    now = ch.get("server_time") or last
+
+    def left(text, t):
+        """"in 11 h 14 min". The EA places a news text near, not at, its time, so the clock time
+        written in the text (local time) wins, on the day closest to where the text sits."""
+        tz = ch.get("tz", 0)
+        at = t + tz                                   # where the text sits, local time
+        m = re.search(r"(\d{1,2}):(\d{2})\s*$", text)
+        if m:
+            day = at - at % 86400
+            want = day + int(m.group(1)) * 3600 + int(m.group(2)) * 60
+            at = min((want - 86400, want, want + 86400), key=lambda c: abs(c - at))
+        mins = max(0, int(at - (now + tz)) // 60)
+        return (f"อีก {mins // 60} ชม. {mins % 60} นาที" if thai else f"in {mins // 60} h {mins % 60} min")
+    labels += [[0, 10_000 + i * 20, 0, f"{o[3].strip()}   ·   {left(o[3].strip(), o[1])}", o[4]] for i, o in enumerate(future)]
     card(d, (14, 40, W - 14, 284), radius=8)
-    t = "ข้อความบนกราฟของ EA" if thai else "TEXT ON THE EA'S CHART"
+    t = "ข่าวและข้อความจาก EA" if thai else "NEWS AND TEXT FROM THE EA"
     d.text((24, 45), t, font=text_font(t, 12), fill=MUTED)
     if not labels:
         msg = "ไม่มีข้อความ (ต้องใช้ MonitorEA 1.43)" if thai else "Nothing to show (needs MonitorEA 1.43)"
@@ -806,8 +832,10 @@ def render_price(data, age, tick, ins):
         d.line((cx, Y(h), cx, Y(l)), fill=colour)
         top, bot = sorted((Y(o), Y(c)))
         d.rectangle((cx - body // 2, top, cx - body // 2 + body - 1, max(bot, top + 1)), fill=colour)
-    d.line([(X(i), Y(v)) for i, v in enumerate(fast)], fill=(190, 120, 255), width=1)
-    d.line([(X(i), Y(v)) for i, v in enumerate(line)], fill=(235, 150, 60), width=1)
+    own_emas = sum(1 for o in objects if o[0] == "t") < 60      # the EA draws its own averages as segments
+    if own_emas:
+        d.line([(X(i), Y(v)) for i, v in enumerate(fast)], fill=(190, 120, 255), width=1)
+        d.line([(X(i), Y(v)) for i, v in enumerate(line)], fill=(235, 150, 60), width=1)
     front()
     for row, (_, start, end, c) in enumerate(SESSIONS):   # one thin row per market session
         y = y1 - 3 - row * 3
@@ -816,7 +844,7 @@ def render_price(data, age, tick, ins):
             if start <= h < end:
                 d.line((X(i) - slot / 2, y, X(i) + slot / 2, y), fill=tuple(v // 2 for v in c), width=2)
     f9 = font("regular", 9)                            # legend, bottom right (pivot labels sit on the left)
-    parts = [("EMA4", (190, 120, 255), None), ("EMA19", (235, 150, 60), None)] + [(name, MUTED, tuple(v // 2 for v in c)) for name, _, _, c in SESSIONS]
+    parts = ([("EMA4", (190, 120, 255), None), ("EMA19", (235, 150, 60), None)] if own_emas else []) + [(name, MUTED, tuple(v // 2 for v in c)) for name, _, _, c in SESSIONS]
     lx = x1 - 4 - sum(text_w(d, t, f9) + (9 if box else 0) + 8 for t, _, box in parts)
     for t, ink, box in parts:
         if box:
