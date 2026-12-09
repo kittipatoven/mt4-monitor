@@ -804,7 +804,8 @@ def render_price(data, age, tick, ins):
     x0, y0, x1, y1 = 6, 56, W - 96, H - 14
     levels = [b[2] for b in bars] + [b[3] for b in bars] + [bid, ask] + [o["open_price"] for o in orders if o.get("open_price")]
     lo, hi = min(levels), max(levels)
-    near = [v for v, *_ in tags] + list(pivots.values()) + [v for v, _ in risks]
+    # zoom like MT4: candles and the orders' own levels; far levels (yesterday, pivots, risk) stay off
+    near = [v for v, label, _ in tags if label.startswith(("AVG", "BE", "TP"))]
     span0 = hi - lo or 10 ** -digits * 50
     for v in near:                                   # include levels that are close, not far ones
         if lo - span0 * .6 <= v <= hi + span0 * .6:
