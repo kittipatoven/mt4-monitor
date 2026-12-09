@@ -10,7 +10,7 @@
 //| API key: MQL4\Files\MonitorEA_key.txt (one line), or InpApiKey.  |
 //+------------------------------------------------------------------+
 #property copyright "MT4 Trading Monitor V1"
-#property version   "1.44"
+#property version   "1.45"
 #property strict
 
 input string InpUrl          = "http://100.x.y.z/api/update"; // Pi URL (Tailscale IP)
@@ -394,7 +394,10 @@ string ObjectsJson(string sym, int tf, datetime since)
    for(int i = 0; i < most && StringLen(items) + StringLen(labels) < 28000; i++)
      {
       string nm = ObjectName(best, i, 0, -1);
-      if(nm == "" || (ObjectGetInteger(best, nm, OBJPROP_TIMEFRAMES) & OBJ_PERIOD_M1) == 0)
+      if(nm == "")
+         continue;
+      long frames = ObjectGetInteger(best, nm, OBJPROP_TIMEFRAMES);   // 0 when MT4 does not say
+      if(frames != 0 && (frames & OBJ_PERIOD_M1) == 0 && frames != OBJ_ALL_PERIODS)
          continue;
       int type = (int)ObjectGetInteger(best, nm, OBJPROP_TYPE);
       long colour = ObjectGetInteger(best, nm, OBJPROP_COLOR);
@@ -524,7 +527,7 @@ string BuildJson()
       + "}";
 
    string mon = "{"
-      + "\"version\":\"1.44\""
+      + "\"version\":\"1.45\""
       + ",\"interval\":" + IntegerToString((int)MathCeil(InpFastMs / 1000.0))
       + ",\"orders_total\":" + IntegerToString(total)
       + ",\"stats_magic\":" + IntegerToString(InpStatsMagic)
